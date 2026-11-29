@@ -50,6 +50,103 @@ def check_filename_includes(filename: str, keyword: str) -> bool:
     return clean_keyword in clean_filename
 
 
+# Columns the app actually reads from each dataset (see core/app_lookup.py).
+# Content detection scores a file against these only, so extra or missing
+# columns outside this list never matter. "anchors": each group needs at least
+# one hit, which keeps a file from matching on generic columns alone.
+USED_COLUMNS = {
+    "ARM SERVICE NOW FILE": {
+        "columns": ["Number", "Name", "Environment", "Business criticality",
+                    "Install Status", "IT Application owner", "Architecture type"],
+        "anchors": [["Number"], ["Install Status", "Business criticality", "IT Application owner", "Architecture type", "Environment"]],
+    },
+    "BA-AS-A-SERVER": {
+        "columns": ["u_business_application_1.number", "u_business_application_1", "u_server_1.fqdn",
+                    "u_server_1.ip_address", "u_server_1.virtual", "u_server_1.environment", "u_server_1.os"],
+        "anchors": [["u_business_application_1.number", "u_business_application_1"], ["u_server_1.fqdn", "u_server_1.ip_address"]],
+    },
+    "CMDB-CI-SERVER": {
+        "columns": ["fqdn", "name", "cpu_core_count", "ram", "disk_space", "os"],
+        "anchors": [["fqdn"], ["cpu_core_count", "ram", "disk_space"]],
+    },
+    "RV_TOOLS": {
+        "columns": ["VM", "DNS Name", "CPUs", "Memory", "Total disk capacity MiB",
+                    "In Use MiB", "OS according to the configuration file"],
+        "anchors": [["VM", "DNS Name"], ["CPUs", "Memory", "Total disk capacity MiB"]],
+    },
+    "AXONIUS DEVICES": {
+        "columns": ["Aggregated: Preferred Host Name (FQDN)", "Aggregated: Preferred Total CPU Cores",
+                    "Aggregated: Preferred Total RAM (GB)", "Aggregated: Preferred Total Disk Space (GB)",
+                    "Aggregated: Preferred OS: Full String"],
+        "anchors": [["Aggregated: Preferred Host Name (FQDN)"]],
+    },
+}
+
+MIN_MATCH = 0.5      # share of the used columns that must be present
+MIN_MARGIN = 0.15    # winner must beat the runner-up by this much
+
+
+def score_columns(columns):
+    """Returns {schema: share of that schema's used columns present}, anchors enforced."""
+    cols = {normalize_name(c) for c in columns}
+    scores = {}
+    for schema, spec in USED_COLUMNS.items():
+        used = [normalize_name(c) for c in spec["columns"]]
+        if not all(any(normalize_name(a) in cols for a in group) for group in spec["anchors"]):
+            continue
+        scores[schema] = sum(1 for c in used if c in cols) / len(used)
+    return scores
+
+
+def detect_schema_from_columns(columns):
+    """
+    Identifies the dataset from its column headers, ignoring the file name.
+    Only the columns the app uses count, so a file missing unused columns still
+    matches. Returns a schema key, or None when no clear winner exists.
+    """
+    ranked = sorted(score_columns(columns).items(), key=lambda kv: kv[1], reverse=True)
+    if not ranked or ranked[0][1] < MIN_MATCH:
+        return None
+    if len(ranked) > 1 and ranked[0][1] - ranked[1][1] < MIN_MARGIN:
+        return None
+    return ranked[0][0]
+
+
+# Columns the app cannot work without. A tuple means "any one of these".
+REQUIRED_COLUMNS = {
+    "ARM SERVICE NOW FILE": ["Number"],
+    "BA-AS-A-SERVER": ["u_business_application_1.number", "u_server_1.fqdn"],
+    "CMDB-CI-SERVER": ["fqdn", "cpu_core_count", "ram", "disk_space"],
+    "RV_TOOLS": [("DNS Name", "VM"), "CPUs", "Memory", "Total disk capacity MiB"],
+}
+
+
+def missing_required_columns(schema, columns):
+    """Returns the required columns absent from `columns` for this schema (empty = OK)."""
+    have = {normalize_name(c) for c in columns}
+    missing = []
+    for req in REQUIRED_COLUMNS.get(schema, []):
+        options = req if isinstance(req, tuple) else (req,)
+        if not any(normalize_name(o) in have for o in options):
+            missing.append(" or ".join(options))
+    return missing
+
+
+def resolve_schema(filename, columns=None, expected_schema=None):
+    """
+    Decides which dataset a file is. Column content wins over file name, since
+    names are not reliable. Falls back to the file name, then expected_schema.
+    """
+    if columns is not None:
+        by_cols = detect_schema_from_columns(columns)
+        if by_cols:
+            return by_cols
+    by_name = detect_schema(filename)
+    if by_name != "Custom / Unknown":
+        return by_name
+    return expected_schema or by_name
+
+
 def detect_schema(filename_or_text):
     """
     Identifies the dataset schema based on lowercase match with special characters removed:
@@ -75,6 +172,10 @@ def detect_schema(filename_or_text):
         return "BA-AS-A-SERVER"
     elif check_filename_includes(clean, "cmdb_ci_server"):
         return "CMDB-CI-SERVER"
+    elif check_filename_includes(clean, "rvtools"):
+        return "RV_TOOLS"
+    elif check_filename_includes(clean, "axonius"):
+        return "AXONIUS DEVICES"
     elif check_filename_includes(clean, "ARM Service now") or ("arm" in clean and "service" in clean):
         return "ARM SERVICE NOW FILE"
 

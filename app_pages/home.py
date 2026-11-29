@@ -8,7 +8,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from core.schemas import detect_schema, KNOWN_SCHEMAS
+from core.schemas import resolve_schema, KNOWN_SCHEMAS
 from core.path_manager import (
     find_local_system_path,
     scan_default_local_files,
@@ -96,19 +96,23 @@ with st.container(border=True):
             loaded_count = 0
             skipped_count = 0
             for path, from_folder in found_files:
-                schema = detect_schema(path.name)
-                if from_folder and schema == "Custom / Unknown":
-                    skipped_count += 1
-                    continue
-                # Replace the previously loaded dataset of the same schema (after a successful load)
-                replaced_keys = [
-                    k for k, v in st.session_state.datasets.items()
-                    if schema != "Custom / Unknown" and v.get("detected_schema") == schema and k != path.name
-                ]
+                prev_datasets = dict(st.session_state.datasets)
                 if load_dataset_from_source(path):
+                    new_schema = st.session_state.datasets[path.name]["detected_schema"]
+                    if from_folder and new_schema == "Custom / Unknown":
+                        # Folder scan: drop files that match no known schema (by name or content)
+                        if path.name in prev_datasets:
+                            st.session_state.datasets[path.name] = prev_datasets[path.name]
+                        else:
+                            del st.session_state.datasets[path.name]
+                        skipped_count += 1
+                        continue
                     loaded_count += 1
-                    for k in replaced_keys:
-                        del st.session_state.datasets[k]
+                    # Replace the previously loaded dataset of the same schema
+                    if new_schema != "Custom / Unknown":
+                        for k in [k for k, v in st.session_state.datasets.items()
+                                  if v.get("detected_schema") == new_schema and k != path.name]:
+                            del st.session_state.datasets[k]
                 else:
                     path_errors.append(f"Could not load: {path}")
             st.session_state["path_load_report"] = {
@@ -135,7 +139,7 @@ with st.container(border=True):
             type=["xlsx", "xls", "csv"],
             accept_multiple_files=True,
             key=f"uploader_all_{st.session_state.uploader_version}",
-            help="One upload for every dataset. Files are matched to slots by their name."
+            help="One upload for every dataset. Files are matched to datasets by their column headers, falling back to file name. Files missing required columns are rejected."
         )
 
         # Sync uploaded files with loaded datasets (one dataset per detected schema)
@@ -147,14 +151,19 @@ with st.container(border=True):
                     st.session_state.datasets.pop(name, None)
             for f in uploaded_files:
                 if f.name not in prev_names:
-                    schema = detect_schema(f.name)
-                    if schema != "Custom / Unknown":
-                        for k in [k for k, v in st.session_state.datasets.items() if v.get("detected_schema") == schema]:
-                            del st.session_state.datasets[k]
-                    load_dataset_from_source(f)
+                    if load_dataset_from_source(f):
+                        # Schema decided by column content; one dataset per schema
+                        schema = st.session_state.datasets[f.name]["detected_schema"]
+                        if schema != "Custom / Unknown":
+                            for k in [k for k, v in st.session_state.datasets.items()
+                                      if v.get("detected_schema") == schema and k != f.name]:
+                                del st.session_state.datasets[k]
             st.session_state["last_upload_names"] = cur_names
             st.session_state.active_app_num = ""
             st.rerun()
+
+    for msg in st.session_state.pop("load_rejections", []):
+        st.error(msg, icon=":material/block:")
 
     # Status of the three required datasets
     status_cols = st.columns(3)
@@ -169,7 +178,7 @@ with st.container(border=True):
                     st.caption(f"`{fname}` | Rows: **{len(meta['df']):,}**")
                 else:
                     st.badge("Missing", icon=":material/warning:", color="orange")
-                    st.caption(f"Upload a file with `{keyword}` in its name.")
+                    st.caption(f"Upload a file with the {label} columns (or `{keyword}` in its name).")
 
 if not st.session_state.datasets:
     # Empty State Guidance
@@ -324,11 +333,22 @@ else:
                     # 2. Azure Target Recommendation Section
                     
                     # Workload & Configuration controls
-                    is_prod_workload = (env.lower() == "production") or (crit.lower() in ["critical", "high"])
+                    auto_prod = (env.lower() == "production") or (crit.lower() in ["critical", "high"])
                     
                     with st.container(border=True):
                         cfg_c1, cfg_c2 = st.columns([1.5, 2.0])
                         with cfg_c1:
+                            prod_mode = st.radio(
+                                "Production workload:",
+                                options=["Auto", "Production", "Non-production"],
+                                index=0,
+                                horizontal=True,
+                                key=f"prod_{selected_app_num}",
+                                help="Auto uses the application's Environment and Business criticality "
+                                     f"(currently {'production' if auto_prod else 'non-production'}). "
+                                     "Pick Production or Non-production to set it by hand.",
+                            )
+                            is_prod_workload = auto_prod if prod_mode == "Auto" else prod_mode == "Production"
                             source_engine = st.selectbox(
                                 "Source database engine:",
                                 options=["IBM Db2", "Generic / Other"],
@@ -342,7 +362,7 @@ else:
                                 options=["Zone-Redundant HA (Dual-Zone Standby)", "Standalone (Single Zone)"],
                                 index=0 if is_prod_workload else 1,
                                 horizontal=True,
-                                key=f"ha_{selected_app_num}",
+                                key=f"ha_{selected_app_num}_{is_prod_workload}",  # re-default HA when the switch flips
                                 help="Zone-redundant HA automatically provisions a synchronous standby in another AZ."
                             )
                             ha_enabled = "Zone-Redundant" in ha_option
@@ -613,7 +633,7 @@ else:
                             else:
                                 new_df = pd.read_excel(io.BytesIO(meta["file_bytes"]), sheet_name=new_sheet)
                             meta["df"] = new_df
-                            meta["detected_schema"] = detect_schema(file_name)
+                            meta["detected_schema"] = resolve_schema(file_name, new_df.columns)
                             st.rerun()
 
                 schema_info = KNOWN_SCHEMAS.get(detected, {})
