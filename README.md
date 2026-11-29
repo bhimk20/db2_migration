@@ -15,29 +15,40 @@ A single-user Streamlit app that inspects migration datasets (ARM ServiceNow, BA
 ```bat
 scripts\run.bat           :: Windows: creates .venv on first run, then starts the app
 ```
-Opens at `http://localhost:8501`. Press the **Sample data** button in the sidebar for synthetic data.
+Opens at `http://localhost:8501`. Press **Sample data** on the Home page for synthetic data.
 
 **Load your files.** On the Home page, paste the path of a file or a folder into the **Load datasets** box, one path per line. Quotes and `~` are fine, and folders are scanned for `.xlsx`, `.xls` and `.csv` files. Drag-and-drop remains available under **Or drop files here**.
+
+**File names do not matter.** Each file is identified by its column headers, using only the columns the app reads. A file that is missing a few other columns still matches. The file name is used only when the columns give no clear answer. One file is kept per dataset type, and loading a new one replaces the old one.
+
+| Dataset | Required columns |
+| :--- | :--- |
+| ARM ServiceNow | `Number` |
+| BA-AS-A-SERVER | `u_business_application_1.number`, `u_server_1.fqdn` |
+| CMDB-CI-SERVER | `fqdn`, `cpu_core_count`, `ram`, `disk_space` |
+| RVTools | `DNS Name` or `VM`, `CPUs`, `Memory`, `Total disk capacity MiB` |
+
+A file that is missing a required column is **rejected** with an error that names the missing columns, so sizing never runs on silent zeros. Your other loaded datasets are unaffected. Axonius and unrecognised files are not checked. A file with the wrong name and a missing key column (for example a CMDB export without `fqdn`) cannot be identified, so it loads as `Custom / Unknown` and takes no part in sizing.
 
 ## Project layout
 
 ```
-app.py               Streamlit entry point: page config, sidebar, navigation
+app.py               Streamlit entry point: page config, sidebar (navigation, dataset status), navigation
 app_pages/
   home.py            Upload, application lookup, sizing recommendation
   research.py        Guided lessons + full research reference
-  db2_connection.py  Shared DB2 sidebar connection panel
+  db2_connection.py  Shared page header, top-right connection popup and database/schema bar
   db2_explorer.py    DB2 object inventory (tables, views, stored procedures)
   db2_assessment.py  DB2 sizing metrics, findings and Azure recommendation
 core/
   azure_recommender.py  Sizing engine (SKU catalog, IOPS caps, rules)
   app_lookup.py         Application -> server lookup and Excel report
-  dataset_loader.py     File loading and schema detection
+  dataset_loader.py     File loading, column-based schema detection, required-column check
   db2_jobs.py           Background assessment jobs, cached in ~/.db2_migration/db2
   db2_metrics.py        Db2 collector (docker exec or ibm_db) and analyzer
   db2_scope.py          Schema / database / all-databases views
   path_manager.py       Saved local paths (stored in ~/.db2_migration/)
-  schemas.py            Dataset schema definitions
+  schemas.py            Dataset schemas: used columns, detection scoring, required columns
   sample_data.py        Synthetic sample data generator
 docs/
   azure_research.md     Sizing research (source of truth for the rules, with a verification log)
@@ -56,7 +67,7 @@ scripts/
   setup_gsdb.ps1        Same as setup_gsdb.sh, for Windows PowerShell
   setup_gsdb.bat        Wrapper that runs setup_gsdb.ps1
 .github/workflows/build.yml   Builds Windows and macOS executables
-.streamlit/config.toml  Theme
+.streamlit/config.toml  Theme (light/dark, Azure blue accent, chart and status colors)
 samples/                Local exports for your own use (git-ignored, never bundled)
 ```
 
@@ -75,9 +86,9 @@ The bundle contains the code, `docs/` and the theme only. Real exports in `sampl
 
 ## DB2
 
-Two pages share one connection. **DB2 explorer** lists the tables (keys, indexes), views and stored procedures/functions of a schema, with a rough rewrite effort per routine. **DB2 assessment** runs read-only queries (`MON_GET_*`, `ADMIN_GET_TAB_INFO`, `SYSCAT.*`) against a Db2 database, takes counter snapshots to derive peak CPU, IOPS and connections, lists migration risks (XML, VECTOR, MDC, routines) and feeds the sizing engine. For a ready-made test database, `scripts/setup_gsdb.sh [container] [database]` installs IBM's Great Outdoors sample (GS_DB; use schema GOSALES or GOSALESDW). Connect through a local Docker container (no driver needed) or over TCP with `pip install ibm_db`. The user needs SYSMON or DBADM. Short samples are a demo only: size production from a representative busy window.
+Two pages share one connection. **DB2 explorer** lists the tables (keys, indexes), views and stored procedures/functions of a schema, with a rough rewrite effort per routine. **DB2 assessment** runs read-only queries (`MON_GET_*`, `ADMIN_GET_TAB_INFO`, `SYSCAT.*`) against a Db2 database, takes counter snapshots to derive peak CPU, IOPS and connections, lists migration risks (XML, VECTOR, MDC, routines) and feeds the sizing engine. For a ready-made test database, `scripts/setup_gsdb.sh [container] [database]` installs IBM's Great Outdoors sample (GS_DB; use schema GOSALES or GOSALESDW). Connect with the status button at the top right of each page (Docker container, no driver needed, or TCP with `pip install ibm_db`): pick the type, press **Test connection**, then **Connect** once the test passes. The database and schema pickers then appear in a bar under the page title. The user needs SYSMON or DBADM. Short samples are a demo only: size production from a representative busy window.
 
-**DB2 assessment.** In the sidebar, connect to a Docker Db2 container (or over TCP with `ibm_db`). One background job reads all databases in the container, and the result stays available across page changes and restarts. Use the scope switch to view it as **Schema**, **Database** or **All databases**. Each database has a storage pie chart showing how its space is used.
+**DB2 assessment.** Click **Not connected** at the top right and connect to a Docker Db2 container (or over TCP with `ibm_db`). One background job reads all databases in the container, and the result stays available across page changes and restarts. Use the scope switch to view it as **Schema**, **Database** or **All databases**. Each database has a storage pie chart showing how its space is used.
 
 **Load test.** Start an assessment with a sampling window at least as long as the test, then run `scripts/load_test.sh [container] [duration_s] [profile]` (default 120 s, steady; on Windows `scripts\load_test.bat [container] [duration_s] [profile]`). It runs 2 workers on SAMPLE and 6 on GS_DB (schema GOSALES) inside the container, then cleans up. Profiles: `steady` (default, flat out), `ramp` (workers connect one by one over the whole duration, so load and connections climb) and `burst` (30 s busy, 30 s idle; use 10 s or less per sample). In the **Databases** tab, GS_DB should show clearly higher CPU, IOPS and connections than SAMPLE.
 
@@ -85,6 +96,7 @@ Two pages share one connection. **DB2 explorer** lists the tables (keys, indexes
 
 Rules follow `docs/azure_research.md` (Canada Central, Flexible Server, v5 SKUs):
 
+- **Production switch:** on the Home page the **Production workload** control is **Auto** (production if Environment is "production" or Business criticality is "critical" or "high"), **Production** or **Non-production**. The last two override the data by hand, per application. On the DB2 assessment page it is an on/off switch.
 - **Production:** General Purpose (D-series, 4 GiB/vCore) by default. Memory Optimized (E-series) when the RAM target needs it or the source RAM:vCPU is above 4:1.
 - **Non-production:** Burstable, dev/test only. No HA.
 - **Advanced inputs:** peak CPU %, hot working set, data growth, peak IOPS and connection counts replace default estimates with your measurements.
@@ -92,3 +104,9 @@ Rules follow `docs/azure_research.md` (Canada Central, Flexible Server, v5 SKUs)
 
 
 docker run -itd --name db2 --cap-add=IPC_LOCK --cap-add=IPC_OWNER --shm-size=1g -e LICENSE=accept -e DB2INST1_PASSWORD=db2inst1 -e DBNAME=SampleDB -p 50000:50000 icr.io/db2_community/db2
+
+## Look and feel
+
+Light theme with an Azure blue accent (`.streamlit/config.toml`; restart Streamlit after editing it). Primary actions (Connect, Load files, Look up) are solid blue. Other buttons are color-coded by label: blue for refresh and test, red for clear and disconnect, green for downloads, orange for retry. Charts use a blue, teal, green, orange, red palette. Streamlit's theme cannot recolor secondary button backgrounds, so those stay white.
+
+The Assessment page shows the Azure PostgreSQL recommendation as three option cards (Conservative 50%, Balanced 65% default, Lean 80% target peak CPU), a six-metric strip, and tabs for Overview, Databases, Workload, Storage and Findings. Long runs show live progress and the page stays usable.
