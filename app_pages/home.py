@@ -22,6 +22,7 @@ importlib.reload(app_lookup)
 importlib.reload(azure_recommender)
 from core.app_lookup import extract_app_numbers, lookup_application, generate_app_excel_bytes
 from core.azure_recommender import recommend_azure_postgresql, extract_domain_from_fqdn, select_azure_sku, generate_azure_markdown_report
+from app_pages.db2_connection import connection_header
 
 
 # Automatic restoration from saved persistent paths on startup
@@ -39,8 +40,7 @@ if "initialized_from_saved_paths" not in st.session_state:
 
 
 # ---------------- MAIN CONTENT ----------------
-st.title("DB2 migration")
-st.caption("Application hardware sizing & target architecture planner")
+connection_header("DB2 migration", "Application hardware sizing & target architecture planner")
 
 # Single upload section on main page
 if "uploader_version" not in st.session_state:
@@ -53,14 +53,12 @@ REQUIRED_DATASETS = [
 ]
 
 with st.container(border=True):
-    col_u_hdr, col_u_actions = st.columns([2.5, 2.5], vertical_alignment="center")
-    with col_u_hdr:
-        st.subheader("Load datasets")
-        st.caption("Point to your Excel or CSV files on this computer. Each file is detected by name and schema.")
-    with col_u_actions:
-        c_btn_local, c_btn_sample, c_btn_clear = st.columns(3)
-        with c_btn_local:
-            if st.button("Load local", icon=":material/bolt:", width="stretch", help="Load detected files from local system and save paths"):
+    with st.container(horizontal=True, vertical_alignment="top"):
+        with st.container(width="stretch"):
+            st.subheader("Load datasets")
+            st.caption("Point to your Excel or CSV files on this computer. Each file is detected by name and schema.")
+        with st.container(horizontal=True, width="content"):
+            if st.button(":blue[Load local]", icon=":material/bolt:", help="Load detected files from local system and save paths"):
                 scanned = scan_default_local_files()
                 slot_schemas = {"arm": "ARM SERVICE NOW FILE", "ba": "BA-AS-A-SERVER", "cmdb": "CMDB-CI-SERVER"}
                 for s_key, s_path in scanned.items():
@@ -68,13 +66,11 @@ with st.container(border=True):
                         load_dataset_from_source(s_path, expected_schema=slot_schemas.get(s_key), slot_key=s_key)
                 st.session_state.active_app_num = ""
                 st.rerun()
-        with c_btn_sample:
-            if st.button("Sample data", icon=":material/science:", width="stretch", help="Load built-in mock datasets"):
+            if st.button(":violet[Sample data]", icon=":material/science:", help="Load built-in mock datasets"):
                 load_sample_data()
                 st.session_state.active_app_num = ""
                 st.rerun()
-        with c_btn_clear:
-            if st.button("Clear all", icon=":material/delete:", width="stretch", help="Clear all loaded datasets and saved path configuration"):
+            if st.button(":red[Clear all]", icon=":material/delete:", help="Clear all loaded datasets and saved path configuration"):
                 st.session_state.datasets.clear()
                 clear_persistent_paths()
                 st.session_state.active_app_num = ""
@@ -91,6 +87,7 @@ with st.container(border=True):
         placeholder="C:\\data\\cmdb_ci_server.xlsx or /Users/me/exports",
         help="One path per line. A file loads directly. A folder is scanned (not its sub-folders) for .xlsx, .xls and .csv files. Quotes around the path are fine.",
     )
+    st.caption("One path per line. A folder is scanned for .xlsx, .xls and .csv files.")
     if st.button("Load files", type="primary", icon=":material/folder_open:", help="Load the files and folders listed above"):
         if not path_text.strip():
             st.warning("Enter at least one file or folder path first.")
@@ -163,7 +160,7 @@ with st.container(border=True):
     status_cols = st.columns(3)
     for col, (label, schema_key, keyword) in zip(status_cols, REQUIRED_DATASETS):
         with col:
-            with st.container(border=True):
+            with st.container(border=True, height="stretch"):
                 st.markdown(f"**{label}**")
                 meta_entry = next(((k, v) for k, v in st.session_state.datasets.items() if v.get("detected_schema") == schema_key), None)
                 if meta_entry:
@@ -176,7 +173,7 @@ with st.container(border=True):
 
 if not st.session_state.datasets:
     # Empty State Guidance
-    st.info("Paste the paths to your Excel or CSV files for **ARM Service Now**, **BA_AS_SERVER**, and **CMDB_CI_SERVER** above and click **Load files**. You can also drop files under **Or drop files here**, or click **Sample data** to preview application sizing immediately.", title="Getting started", icon=":material/lightbulb:")
+    st.info("Paste the paths to your ARM Service Now, BA_AS_SERVER and CMDB_CI_SERVER files above and click **Load files**. You can also drop files, or click **Sample data** to preview application sizing right away.", title="Getting started", icon=":material/lightbulb:")
 else:
     # Top-level Tabs
     main_tab_lookup, main_tab_explorer = st.tabs([":material/search: Application sizing lookup", ":material/table_chart: Raw datasets explorer"])
@@ -209,7 +206,7 @@ else:
         with col_btn:
             st.write("")
             st.write("")
-            lookup_clicked = st.button("Look up", icon=":material/search:", width="stretch")
+            lookup_clicked = st.button("Look up", type="primary", icon=":material/search:", width="stretch")
 
         # Resolve selected application:
         # Priority: explicit typed text, then dropdown selection

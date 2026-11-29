@@ -13,9 +13,29 @@ from core.dataset_loader import convert_df_to_excel_bytes
 from core.db2_jobs import get_job
 from core.db2_scope import scope_objects
 
-st.title("DB2 explorer")
-st.caption("Read-only look at the objects in one database, or one schema of it: tables, views, stored procedures "
-           "and functions.")
+src = connection_form("DB2 explorer", "Read-only look at the objects in one database, or one schema of it: tables, views, "
+                      "stored procedures and functions.", needs="objects")
+if src is None:
+    st.info("Open **Not connected** at the top right to enter your Db2 details. Results appear here after the assessment runs.",
+            icon=":material/info:")
+    st.stop()
+job = get_job(src)
+objs = scope_objects(job.objects, src.database, src.schema) if job else None
+
+# A refresh runs in the background. The previous read stays on screen until it finishes.
+refreshing = bool(job and job.active)
+if refreshing:
+    pct = min(max(float(job.progress), 0.0), 1.0)
+    st.info(f"{job.stage}. You can keep working and browsing other pages.", title="Refreshing objects",
+            icon=":material/progress_activity:")
+    st.progress(pct, text=f"{int(pct * 100)}%")
+    if objs:
+        st.caption("Showing the previous read until the refresh finishes.")
+
+if not objs:
+    if not refreshing and not (job and job.status == "error"):
+        st.info("Reading the catalog. The tables appear here in a few seconds.", icon=":material/hourglass_top:")
+    st.stop()
 
 with st.expander("How to read this page"):
     st.markdown(
@@ -27,46 +47,52 @@ with st.expander("How to read this page"):
         "- Nothing is changed on the database."
     )
 
-src = connection_form(needs="objects")
-if src is None:
-    st.info("Connect to a database in the sidebar.", icon=":material/arrow_back:")
-    st.stop()
-job = get_job(src)
-objs = scope_objects(job.objects, src.database, src.schema) if job else None
-if not objs:
-    if not (job and job.status == "error"):
-        st.info("Reading the catalog. The tables appear here in a few seconds.", icon=":material/hourglass_top:")
-    st.stop()
-
 tdf, vdf, rdf = objs["tables"], objs["views"], objs["routines"]
 scope_name = objs["schema"] or "all schemas"
 st.subheader(f"{objs['database']} / {scope_name}")
-m = st.columns(5)
-m[0].metric("Tables", len(tdf))
-m[1].metric("Views", len(vdf))
-m[2].metric("Stored procedures", int((rdf["type"] == "Procedure").sum()))
-m[3].metric("Functions", int((rdf["type"] == "Function").sum()))
-m[4].metric("Triggers", objs["counts"]["triggers"])
+
+with st.container(border=True):
+    m = st.columns(5)
+    m[0].metric("Tables", len(tdf))
+    m[1].metric("Views", len(vdf))
+    m[2].metric("Stored procedures", int((rdf["type"] == "Procedure").sum()))
+    m[3].metric("Functions", int((rdf["type"] == "Function").sum()))
+    m[4].metric("Triggers", objs["counts"]["triggers"])
 
 t_tab, t_view, t_rt = st.tabs(["Tables", "Views", "Stored procedures & functions"])
 with t_tab:
-    with st.expander("Column guide"):
-        st.caption("Structure per table. 'rows' = -1 means Db2 has no statistics (RUNSTATS never ran).")
-    st.markdown("**Largest tables by rows**")
-    with_stats = tdf[tdf["rows"] >= 0]
-    if len(with_stats):
-        top = with_stats.nlargest(15, "rows").copy()
-        multi_schema = tdf["schema"].nunique() > 1
-        top["label"] = (top["schema"] + "." + top["table"]) if multi_schema else top["table"]
-        st.bar_chart(top, x="label", y="rows", horizontal=True, sort=False,
-                     x_label="Table", y_label="Rows", alt="Bar chart of the 15 largest tables by row count")
-    else:
-        st.caption("No table statistics yet.")
-    n_stale = int((tdf["rows"] < 0).sum())
-    if n_stale:
-        st.caption(f"{n_stale} table(s) have no statistics and are left out of the chart.")
-    q = st.text_input("Filter tables", key="db2_filter_tables", placeholder="name contains...")
-    st.dataframe(tdf[tdf["table"].str.contains(q, case=False, regex=False)] if q else tdf, hide_index=True,
+    multi_schema = tdf["schema"].nunique() > 1 if "schema" in tdf.columns else False
+    schemas = sorted(tdf["schema"].unique()) if multi_schema else []
+
+    c_chart, c_filter = st.columns(2)
+    with c_filter:
+        with st.container(border=True):
+            st.markdown("**Filter tables**")
+            q = st.text_input("Table name", key="db2_filter_tables", placeholder="name contains...")
+            schema_sel = "All"
+            if multi_schema:
+                schema_sel = (st.pills("Schema", ["All"] + schemas, default="All", key="db2_table_schema")
+                              or "All")
+            st.caption("Rows = -1 means Db2 has no statistics (RUNSTATS never ran).")
+
+    tdf_view = tdf if schema_sel == "All" else tdf[tdf["schema"] == schema_sel]
+    with c_chart:
+        with st.container(border=True):
+            st.markdown("**Largest tables by rows**")
+            with_stats = tdf_view[tdf_view["rows"] >= 0]
+            if len(with_stats):
+                top = with_stats.nlargest(15, "rows").copy()
+                top["label"] = (top["schema"] + "." + top["table"]) if multi_schema else top["table"]
+                st.bar_chart(top, x="label", y="rows", horizontal=True, sort=False,
+                             x_label="Table", y_label="Rows", alt="Bar chart of the 15 largest tables by row count")
+            else:
+                st.caption("No table statistics yet.")
+            n_stale = int((tdf_view["rows"] < 0).sum())
+            if n_stale:
+                st.caption(f"{n_stale} table(s) have no statistics and are left out of the chart.")
+
+    shown = tdf_view[tdf_view["table"].str.contains(q, case=False, regex=False)] if q else tdf_view
+    st.dataframe(shown, hide_index=True,
                  column_config={"rows": st.column_config.NumberColumn("Rows", format="localized")},
                  alt="Table inventory with schema, columns, rows and keys per table")
 with t_view:
@@ -124,7 +150,7 @@ with t_rt:
     else:
         st.caption("No stored procedures or functions in this schema.")
 
-st.download_button("Download object inventory (.xlsx)",
+st.download_button(":green[Download object inventory (.xlsx)]",
                    data=lambda: convert_df_to_excel_bytes({"Tables": tdf, "Views": vdf, "Routines": rdf}),
                    icon=":material/download:",
                    file_name=f"db2_{objs['database']}_{objs['schema'] or 'all'}_objects.xlsx",
