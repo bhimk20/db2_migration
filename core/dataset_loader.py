@@ -6,7 +6,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from core.schemas import detect_schema
+from core.schemas import detect_schema, resolve_schema, missing_required_columns
 from core.path_manager import find_local_system_path, save_persistent_path
 from core.sample_data import generate_sample_datasets
 
@@ -41,9 +41,7 @@ def load_dataset_from_source(source, expected_schema=None, slot_key=None):
         return False
 
     try:
-        schema = detect_schema(file_name)
-        if schema == "Custom / Unknown" and expected_schema:
-            schema = expected_schema
+        schema = None  # decided from column content once the data is read
 
         if file_path:
             if file_name.endswith((".xlsx", ".xls")):
@@ -77,6 +75,15 @@ def load_dataset_from_source(source, expected_schema=None, slot_key=None):
                 sheet_names = ["default"]
                 pref_sheet = "default"
                 is_excel = False
+
+            schema = resolve_schema(file_name, df.columns, expected_schema)
+            missing = missing_required_columns(schema, df.columns)
+            if missing:
+                msg = f"{file_name} rejected: {schema} is missing required column(s): {', '.join(missing)}"
+                st.error(msg)
+                # st.error is wiped by the st.rerun() after uploads, so keep it for the page to show
+                st.session_state.setdefault("load_rejections", []).append(msg)
+                return False
 
             # Persist path if slot_key provided or derivable
             derived_slot = slot_key
@@ -119,6 +126,14 @@ def load_dataset_from_source(source, expected_schema=None, slot_key=None):
                 pref_sheet = "default"
                 is_excel = False
 
+            schema = resolve_schema(file_name, df.columns, expected_schema)
+            missing = missing_required_columns(schema, df.columns)
+            if missing:
+                msg = f"{file_name} rejected: {schema} is missing required column(s): {', '.join(missing)}"
+                st.error(msg)
+                # st.error is wiped by the st.rerun() after uploads, so keep it for the page to show
+                st.session_state.setdefault("load_rejections", []).append(msg)
+                return False
             st.session_state.datasets[file_name] = {
                 "file_path": None,
                 "file_bytes": file_bytes,

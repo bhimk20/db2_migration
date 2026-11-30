@@ -29,7 +29,9 @@ _OBJECT_COLS = {
     "tables": ["schema", "table", "columns", "rows", "organization", "pk_columns", "foreign_keys",
                "indexes", "triggers"],
     "views": ["schema", "view", "valid", "text_length", "dependencies"],
-    "routines": ["schema", "routine", "type", "language", "parameters", "text_length", "db2_features", "effort"],
+    "routines": ["schema", "routine", "specific", "type", "language", "parameters", "text_length", "cursor", "handler",
+                 "dynamic_sql", "signal", "diagnostics", "temp_table", "branches", "loops", "calls", "lines",
+                 "db2_features", "complexity_score", "effort"],
 }
 
 

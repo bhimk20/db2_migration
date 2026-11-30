@@ -10,6 +10,8 @@ from pathlib import Path
 
 import streamlit as st
 
+from app_pages.db2_connection import connection_header
+
 RESEARCH_FILE = Path(__file__).resolve().parents[1] / "docs" / "azure_research.md"
 
 LESSONS = [
@@ -197,22 +199,12 @@ def go_next() -> None:
     i = NAMES.index(st.session_state.lesson)
     if i + 1 < len(NAMES):
         st.session_state.lesson = NAMES[i + 1]
-        st.session_state.cur = NAMES[i + 1]
 
 
 def go_prev() -> None:
     i = NAMES.index(st.session_state.lesson)
     if i > 0:
         st.session_state.lesson = NAMES[i - 1]
-        st.session_state.cur = NAMES[i - 1]
-
-
-def pick_lesson() -> None:
-    """Pills can be deselected; snap back to the current lesson if so."""
-    if st.session_state.lesson is None:
-        st.session_state.lesson = st.session_state.cur
-    else:
-        st.session_state.cur = st.session_state.lesson
 
 
 # ---------------------------------------------------------------- lessons --
@@ -752,44 +744,46 @@ if "done" not in st.session_state:
     st.session_state.done = set()
 if "lesson" not in st.session_state:
     st.session_state.lesson = NAMES[0]
-if "cur" not in st.session_state:
-    st.session_state.cur = st.session_state.lesson
 
 
 def lesson_done(name: str) -> bool:
     return any(k in st.session_state.done for k in QUIZ_KEYS[name])
 
 
-with st.container(width=880):
-    st.title("Learn: sizing PostgreSQL on Azure")
-    learn_tab, ref_tab = st.tabs([":material/school: Guided lessons", ":material/menu_book: Full reference"])
+connection_header("Research & guide", "Short lessons that explain how the recommendation is built.")
+learn_tab, ref_tab = st.tabs([":material/school: Guided lessons", ":material/menu_book: Full reference"])
 
-    with learn_tab:
-        total = len(NAMES)
-        done_n = sum(lesson_done(n) for n in NAMES)
-        st.progress(done_n / total, text=f"{done_n} of {total} lessons checked off")
+with learn_tab:
+    total = len(NAMES)
+    done = {n for n in NAMES if lesson_done(n)}  # captured here so format_func never reads session state
+    nav_col, body_col = st.columns([1, 3], gap="large", vertical_alignment="top")
 
-        lesson = st.pills(
-            "Lesson",
-            NAMES,
-            key="lesson",
-            on_change=pick_lesson,
-            format_func=lambda n: f"{':material/check_circle:' if lesson_done(n) else ICONS[n]} {n}",
-            label_visibility="collapsed",
-        )
-        lesson = lesson or st.session_state.cur
+    with nav_col:
+        with st.container(border=True):
+            st.progress(len(done) / total, text=f"{len(done)} of {total} lessons checked off")
+            lesson = st.radio(
+                "Lesson",
+                NAMES,
+                key="lesson",
+                format_func=lambda n: f"{':material/check_circle:' if n in done else ICONS[n]} {n}",
+                label_visibility="collapsed",
+            )
+
+    with body_col:
         idx = NAMES.index(lesson)
-        st.subheader(f"{idx + 1}. {lesson}")
-        RENDER[lesson]()
-        sources_box(lesson)
+        with st.container(border=True):
+            st.caption(f"Lesson {idx + 1} of {total}")
+            st.subheader(lesson)
+            RENDER[lesson]()
+            sources_box(lesson)
 
-        prev_col, next_col = st.columns(2)
-        if idx > 0:
-            prev_col.button(f"Back: {NAMES[idx - 1]}", on_click=go_prev, icon=":material/arrow_back:")
-        if idx + 1 < total:
-            next_col.button(f"Next: {NAMES[idx + 1]}", on_click=go_next, icon=":material/arrow_forward:", type="primary")
-        else:
+            prev_col, next_col = st.columns(2)
+            if idx > 0:
+                prev_col.button(f"Back: {NAMES[idx - 1]}", on_click=go_prev, icon=":material/arrow_back:", width="stretch")
+            if idx + 1 < total:
+                next_col.button(f"Next: {NAMES[idx + 1]}", on_click=go_next, icon=":material/arrow_forward:", type="primary", width="stretch")
+        if idx + 1 == total:
             st.success("That's the whole path. The Full reference tab has every detail and source.", icon=":material/celebration:")
 
-    with ref_tab:
-        render_reference()
+with ref_tab:
+    render_reference()

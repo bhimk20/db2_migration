@@ -92,7 +92,7 @@ def _run_docker(src: Db2Source, sql: str) -> List[List[str]]:
     # db2 -x exit code 1 = "no rows"; >=2 = error
     if proc.returncode >= 2 or "SQL0" in out[:20] or "SQL1" in out[:20]:
         raise Db2Error((out or proc.stderr).strip()[:500])
-    return [line.split(SEP) for line in out.splitlines() if line.strip()]
+    return [line.rstrip().split(SEP) for line in out.splitlines() if line.strip()]
 
 
 def _run_driver(src: Db2Source, sql: str) -> List[List[str]]:
@@ -106,7 +106,8 @@ def _run_driver(src: Db2Source, sql: str) -> List[List[str]]:
     try:
         cur = conn.cursor()
         cur.execute(sql)
-        return [[("" if v is None else str(v)) for v in row] for row in cur.fetchall()]
+        # every query is one `a|b|c` string column (see run_sql); split like the docker path does
+        return [("" if row[0] is None else str(row[0])).rstrip().split(SEP) for row in cur.fetchall()]
     finally:
         conn.close()
 
@@ -211,23 +212,183 @@ def collect_static(src: Db2Source) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------- object inventory
-_ROUTINE_FLAGS = {  # Db2 SQL PL features that need manual rewrite for PL/pgSQL
-    "cursor": "DECLARE%CURSOR",
-    "handler": "HANDLER FOR",
-    "dynamic_sql": "PREPARE ",
-    "signal": "SIGNAL ",
-    "diagnostics": "GET DIAGNOSTICS",
-    "temp_table": "DECLARE GLOBAL TEMPORARY",
+_ROUTINE_FLAGS = {  # Db2 SQL PL features that need manual rewrite for PL/pgSQL (columns hold occurrence counts)
+    "cursor": r"\bDECLARE\s+[\w$#@\"]+\s+(?:(?:INSENSITIVE|ASENSITIVE|SENSITIVE|SCROLL|NO\s+SCROLL)\s+)*CURSOR\b",
+    "handler": r"\bDECLARE\s+(?:CONTINUE|EXIT|UNDO)\s+HANDLER\b",
+    "dynamic_sql": r"\bPREPARE\b|\bEXECUTE\s+IMMEDIATE\b",
+    "signal": r"\b(?:RE)?SIGNAL\b",
+    "diagnostics": r"\bGET\s+DIAGNOSTICS\b",
+    "temp_table": r"\bDECLARE\s+GLOBAL\s+TEMPORARY\b",
 }
+# Control flow and size counted for the complexity score (not Db2-specific by themselves)
+_ROUTINE_SHAPE = {
+    "branches": r"\bEND\s+(?:IF|CASE)\b",
+    "loops": r"\bEND\s+(?:WHILE|FOR|LOOP|REPEAT)\b",
+    "calls": r"\bCALL\s+[\w.$#@\"]+",
+}
+ROUTINE_COUNT_COLS = [*_ROUTINE_FLAGS, *_ROUTINE_SHAPE, "lines"]
+# Score weight per occurrence. Db2-only features cost the most because they have no direct PL/pgSQL twin.
+COMPLEXITY_WEIGHTS = {"cursor": 3, "handler": 3, "dynamic_sql": 4, "signal": 1, "diagnostics": 2, "temp_table": 3,
+                      "branches": 1, "loops": 2, "calls": 1, "lines": 0.05}
+COMPLEXITY_MEDIUM, COMPLEXITY_HIGH = 15, 40   # score thresholds
+
+_COMMENTS_STRINGS = re.compile(r"/\*.*?\*/|--[^\n]*|'(?:[^']|'')*'", re.S)
+_FLAG_RES = {k: re.compile(v, re.I) for k, v in {**_ROUTINE_FLAGS, **_ROUTINE_SHAPE}.items()}
 
 
-def _routine_effort(language: str, lines: float, flags: int) -> str:
-    """Rough rewrite effort for a routine: High / Medium / Low."""
-    if language.strip().upper() != "SQL" or flags >= 2 or lines > 200:
+def routine_counts(text: str) -> Dict[str, int]:
+    """Occurrences of SQL PL constructs in one routine body (comments and string literals ignored)."""
+    code = _COMMENTS_STRINGS.sub(" ", text or "")
+    out = {k: len(rx.findall(code)) for k, rx in _FLAG_RES.items()}
+    out["lines"] = (text.count("\n") + 1) if text and text.strip() else 0
+    return out
+
+
+def complexity_score(counts: Dict[str, Any]) -> float:
+    return round(sum(float(counts.get(k, 0) or 0) * w for k, w in COMPLEXITY_WEIGHTS.items()), 1)
+
+
+def _routine_effort(language: str, score: float) -> str:
+    """Rewrite effort for a routine: High / Medium / Low. Non-SQL (external) routines are always High."""
+    if language.strip().upper() != "SQL" or score >= COMPLEXITY_HIGH:
         return "High"
-    if flags == 1 or lines > 30:
-        return "Medium"
-    return "Low"
+    return "Medium" if score >= COMPLEXITY_MEDIUM else "Low"
+
+
+# Source text is CLOB and multi-line, so it is read in chunks with newlines folded into a marker
+_CHUNK = 2000
+_NL, _EOC = "~n", "~e"
+
+
+def _run_raw(src: Db2Source, sql: str) -> List[str]:
+    rows = _run_docker(src, sql) if src.container else _run_driver(src, sql)
+    return [SEP.join(r) for r in rows]
+
+
+def _fetch_source(src: Db2Source, table: str, keys: List[str], text_col: str, where: str) -> Dict[tuple, str]:
+    """{key tuple: full source text} for catalog rows matching `where` (alias `t`), read chunk by chunk."""
+    src.validate()
+    kexpr = f"||'{SEP}'||".join(f"rtrim(t.{k})" for k in keys)
+    out: Dict[tuple, str] = {}
+    off = 0
+    while True:
+        chunk = (f"replace(replace(cast(substr(t.{text_col},{off + 1},least({_CHUNK},length(t.{text_col})-{off})) as varchar({_CHUNK * 4})),"
+                 f"chr(13),''),chr(10),'{_NL}')")
+        sql = (f"select {kexpr}||'{SEP}'||{chunk}||'{_EOC}' from {table} t "
+               f"where {where} and length(t.{text_col}) > {off}")
+        rows = _run_raw(src, sql)
+        if not rows:
+            return {k: v.replace(_NL, "\n") for k, v in out.items()}
+        for line in rows:
+            *key, rest = line.split(SEP, len(keys))
+            out[tuple(key)] = out.get(tuple(key), "") + rest.rpartition(_EOC)[0]
+        off += _CHUNK
+
+
+def _lit(value: str) -> str:
+    if not _IDENT.match(value or ""):
+        raise ValueError(f"Invalid name: {value!r}")
+    return "'" + value + "'"
+
+
+def get_routine_source(src: Db2Source, schema: str, specific: str) -> str:
+    """SQL source of one procedure / function (by schema and specific name). Empty for external routines."""
+    got = _fetch_source(src, "syscat.routines", ["routineschema", "specificname"], "text",
+                        f"t.routineschema={_lit(schema)} and t.specificname={_lit(specific)}")
+    return next(iter(got.values()), "")
+
+
+def get_view_source(src: Db2Source, schema: str, view: str) -> str:
+    got = _fetch_source(src, "syscat.views", ["viewschema", "viewname"], "text",
+                        f"t.viewschema={_lit(schema)} and t.viewname={_lit(view)}")
+    return next(iter(got.values()), "")
+
+
+_COL_SIZED = {"CHARACTER", "CHAR", "VARCHAR", "GRAPHIC", "VARGRAPHIC", "BINARY", "VARBINARY", "CLOB", "BLOB", "DBCLOB"}
+_RULES = {"A": "NO ACTION", "C": "CASCADE", "N": "SET NULL", "R": "RESTRICT"}
+
+
+def format_table_ddl(schema: str, table: str, cols: List[List[str]], cons: Dict[str, tuple],
+                     fks: Dict[str, tuple], indexes: List[tuple]) -> str:
+    """CREATE TABLE text from catalog pieces.
+
+    cols:    [name, type, length, scale, nulls(Y/N), identity(Y/N), generated(A/D/''), default, expr]
+    cons:    {constraint: (kind P/U, [columns])}
+    fks:     {constraint: ([columns], parent schema, parent table, [parent columns], delete rule, update rule)}
+    indexes: [(name, unique(bool), [column specs])]
+    """
+    lines = []
+    for name, typ, length, scale, nulls, ident, gen, default, expr in cols:
+        t = typ.upper()
+        if t == "DECIMAL":
+            t += f"({length},{scale})"
+        elif t in _COL_SIZED:
+            t += f"({length})"
+        parts = [f'  "{name}" {t}']
+        if nulls == "N":
+            parts.append("NOT NULL")
+        if ident == "Y":
+            parts.append(f"GENERATED {'ALWAYS' if gen == 'A' else 'BY DEFAULT'} AS IDENTITY")
+        elif gen == "A" and expr:
+            parts.append(f"GENERATED ALWAYS AS ({expr})")
+        elif default:
+            parts.append(f"DEFAULT {default}")
+        lines.append(" ".join(parts))
+    for cname, (kind, ccols) in cons.items():
+        kw = "PRIMARY KEY" if kind == "P" else "UNIQUE"
+        lines.append(f'  CONSTRAINT "{cname}" {kw} ({", ".join(chr(34) + c + chr(34) for c in ccols)})')
+    for cname, (fcols, ps, pt, pcols, dr, ur) in fks.items():
+        q = lambda xs: ", ".join(f'"{x}"' for x in xs)
+        lines.append(f'  CONSTRAINT "{cname}" FOREIGN KEY ({q(fcols)}) REFERENCES "{ps}"."{pt}" ({q(pcols)})'
+                     f" ON DELETE {_RULES.get(dr, 'NO ACTION')} ON UPDATE {_RULES.get(ur, 'NO ACTION')}")
+    out = [f'CREATE TABLE "{schema}"."{table}" (\n' + ",\n".join(lines) + "\n);"]
+    for iname, unique, icols in indexes:
+        out.append(f'CREATE {"UNIQUE " if unique else ""}INDEX "{schema}"."{iname}" ON "{schema}"."{table}" '
+                   f'({", ".join(icols)});')
+    return "\n\n".join(out)
+
+
+def get_table_ddl(src: Db2Source, schema: str, table: str) -> str:
+    """CREATE TABLE + CREATE INDEX text rebuilt from SYSCAT (columns, keys, foreign keys, indexes).
+    Not exact db2look output: no tablespace, storage or partitioning clauses."""
+    s, t = _lit(schema), _lit(table)
+    where = f"tabschema={s} and tabname={t}"
+
+    def rows(exprs: List[str], tail: str, n: int) -> List[List[str]]:
+        # last field may hold text containing the separator
+        return [r[:n - 1] + [SEP.join(r[n - 1:])] for r in run_sql(src, exprs, tail)]
+
+    cols = rows(["colname", "typename", "length", "scale", "nulls", "identity", "coalesce(generated,'')",
+                 "coalesce(default,'')", "coalesce(text,'')"],
+                f"from syscat.columns where {where} order by colno", 9)
+    if not cols:
+        raise Db2Error(f"Table {schema}.{table} not found")
+    kc: Dict[str, List[str]] = {}
+    for cn, col in run_sql(src, ["constname", "colname"],
+                           f"from syscat.keycoluse where {where} order by constname, colseq"):
+        kc.setdefault(cn, []).append(col)
+    cons = {cn: (k, kc.get(cn, [])) for cn, k in
+            run_sql(src, ["constname", "type"], f"from syscat.tabconst where {where} and type in ('P','U') "
+                                                f"order by type desc, constname")}
+    fks: Dict[str, tuple] = {}
+    for cn, ps, pt, pk, dr, ur in run_sql(src, ["constname", "reftabschema", "reftabname", "refkeyname",
+                                               "deleterule", "updaterule"],
+                                          f"from syscat.references where {where} order by constname"):
+        parent = [c for _, c in run_sql(src, ["constname", "colname"],
+                                        f"from syscat.keycoluse where tabschema={_lit(ps)} and "
+                                        f"tabname={_lit(pt)} and constname={_lit(pk)} order by colseq")]
+        fks[cn] = (kc.get(cn, []), ps, pt, parent, dr, ur)
+    uniq_sets = {tuple(c) for k, c in cons.values() if k == "U"}
+    idx = []
+    for iname, rule in run_sql(src, ["indname", "uniquerule"],
+                               f"from syscat.indexes where {where} and uniquerule<>'P' order by indname"):
+        icols = run_sql(src, ["colname", "colorder"],
+                        f"from syscat.indexcoluse where indschema in (select indschema from syscat.indexes "
+                        f"where {where} and indname={_lit(iname)}) and indname={_lit(iname)} order by colseq")
+        if rule == "U" and tuple(c for c, _ in icols) in uniq_sets:
+            continue   # index created by a UNIQUE constraint
+        idx.append((iname, rule == "U", [f'"{c}"' + (" DESC" if o == "D" else "") for c, o in icols]))
+    return format_table_ddl(schema, table, cols, cons, fks, idx)
 
 
 def list_containers() -> List[str]:
@@ -306,21 +467,23 @@ def collect_objects(src: Db2Source) -> Dict[str, Any]:
         vdf[c] = pd.to_numeric(vdf[c], errors="coerce").fillna(0).astype(int)
     out["views"] = vdf
 
-    body = "upper(cast(substr(r.text,1,32000) as varchar(32000)))"
-    flag_exprs = [f"case when {body} like '%{pat}%' then 1 else 0 end" for pat in _ROUTINE_FLAGS.values()]
-    r = run_sql(src, ["r.routineschema", "r.routinename", "r.routinetype", "r.language", "r.parm_count",
-                      "coalesce(length(r.text),0)", *flag_exprs],
+    r = run_sql(src, ["r.routineschema", "r.routinename", "r.specificname", "r.routinetype", "r.language",
+                      "r.parm_count", "coalesce(length(r.text),0)"],
                 f"from syscat.routines r where r.routineschema {_USER_SCHEMAS} and r.routinetype in ('P','F') "
                 f"order by r.routineschema, r.routinename")
-    rdf = pd.DataFrame(r, columns=["schema", "routine", "type", "language", "parameters", "text_length",
-                                   *_ROUTINE_FLAGS])
+    rdf = pd.DataFrame(r, columns=["schema", "routine", "specific", "type", "language", "parameters", "text_length"])
     rdf["type"] = rdf["type"].map({"P": "Procedure", "F": "Function"}).fillna(rdf["type"])
-    for c in ("parameters", "text_length", *_ROUTINE_FLAGS):
+    for c in ("parameters", "text_length"):
         rdf[c] = pd.to_numeric(rdf[c], errors="coerce").fillna(0).astype(int)
-    rdf["db2_features"] = rdf[list(_ROUTINE_FLAGS)].sum(axis=1)
-    # ~60 characters per line of SQL PL
-    rdf["effort"] = [_routine_effort(l, n / 60.0, f) for l, n, f in
-                     zip(rdf["language"], rdf["text_length"], rdf["db2_features"])]
+    # Source is read here only to count constructs; the text itself is not kept (viewer fetches it on demand)
+    texts = _fetch_source(src, "syscat.routines", ["routineschema", "specificname"], "text",
+                          f"t.routineschema {_USER_SCHEMAS} and t.routinetype in ('P','F')")
+    counts = [routine_counts(texts.get((sch, spec), "")) for sch, spec in zip(rdf["schema"], rdf["specific"])]
+    cdf = pd.DataFrame(counts, columns=ROUTINE_COUNT_COLS, index=rdf.index).fillna(0).astype(int)
+    rdf = pd.concat([rdf, cdf], axis=1)
+    rdf["db2_features"] = (rdf[list(_ROUTINE_FLAGS)] > 0).sum(axis=1)
+    rdf["complexity_score"] = [complexity_score(row) for row in cdf.to_dict("records")]
+    rdf["effort"] = [_routine_effort(l, sc) for l, sc in zip(rdf["language"], rdf["complexity_score"])]
     out["routines"] = rdf
 
     out["counts_by_schema"] = _grouped_counts(src, schemas, [
