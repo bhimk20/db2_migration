@@ -102,12 +102,17 @@ def _run_driver(src: Db2Source, sql: str) -> List[List[str]]:
         raise Db2Error("ibm_db is not installed (pip install ibm_db) and no container was given") from exc
     dsn = (f"DATABASE={src.database};HOSTNAME={src.host};PORT={src.port};PROTOCOL=TCPIP;"
            f"UID={src.user};PWD={src.password};")
-    conn = ibm_db_dbi.connect(dsn, "", "")
+    try:
+        conn = ibm_db_dbi.connect(dsn, "", "")
+    except Exception as exc:  # noqa: BLE001 - driver errors (ibm_db_dbi.Error and friends) become Db2Error
+        raise Db2Error(f"Cannot connect to {src.host}:{src.port}/{src.database}: {str(exc).strip()[:400]}") from exc
     try:
         cur = conn.cursor()
         cur.execute(sql)
         # every query is one `a|b|c` string column (see run_sql); split like the docker path does
         return [("" if row[0] is None else str(row[0])).rstrip().split(SEP) for row in cur.fetchall()]
+    except Exception as exc:  # noqa: BLE001
+        raise Db2Error(str(exc).strip()[:400]) from exc
     finally:
         conn.close()
 

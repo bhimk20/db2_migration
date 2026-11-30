@@ -207,6 +207,9 @@ def _connection_dialog() -> None:
                 dbs = list_databases(Db2Source(**cfg))
                 if not dbs and not docker_mode and typed:
                     dbs = [typed]
+                if not docker_mode:  # TCP: list_databases does not connect, so prove the login and catalog access here
+                    run_sql(Db2Source(database=typed, **cfg), ["current server"], "from sysibm.sysdummy1")
+                    run_sql(Db2Source(database=typed, **cfg), ["schemaname"], "from syscat.schemata fetch first 1 rows only")
                 version = _probe(Db2Source(database=dbs[0] if dbs else typed, **cfg))
             ms = int((time.time() - t0) * 1000)
             parts = [f"Db2 {version}" if version else "", f"reachable in {ms} ms",
