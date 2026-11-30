@@ -25,6 +25,8 @@ from core.app_lookup import extract_app_numbers, lookup_application, generate_ap
 from core.azure_recommender import recommend_azure_postgresql, extract_domain_from_fqdn, select_azure_sku, generate_azure_markdown_report
 from app_pages.db2_connection import connection_header
 from core.wizard_ui import breadcrumb, env_domain_select
+from app_pages.pricing_ui import MODEL_KEY, PRICING_CAPTION, REGION_KEY, cost_for, money, pricing_controls
+from core.azure_pricing import MODELS
 
 
 # Automatic restoration from saved persistent paths on startup
@@ -353,6 +355,8 @@ else:
                         environment_hint=("Application is marked production in the catalog." if auto_prod
                                           else "Application is not marked production in the catalog."),
                         domain_hint=f"{len(domain_list)} domain(s) found. Sizing uses the selected servers of this domain only.")
+                    pricing_controls("home")
+                    st.caption("Prices are in CAD from the live Azure Retail Prices API.")
                 chosen_domain = ss[dom_key]
                 domain_df = servers_df[server_domains == chosen_domain].reset_index(drop=True)
                 domain_fqdns = domain_df["Server FQDN"].fillna("").tolist()
@@ -505,6 +509,19 @@ else:
                                       "Sync replication" if azure_rec["ha_enabled"] else "Single zone",
                                       help=bullets(why["high_availability"]["justification"],
                                                    f"Application environment: {env}, business criticality: {crit}"))
+                            region_, model_ = ss.get(REGION_KEY, "canadacentral"), MODELS[ss.get(MODEL_KEY, "Pay-as-you-go")]
+                            cost = cost_for(azure_rec, region_, model_)
+                            if cost:
+                                st.metric(f"Estimated monthly cost ({region_})", money(cost["monthly"]),
+                                          f"{money(cost['annual'])} / year" + (f" · {cost['savings_pct']:.0f}% below pay-as-you-go" if cost["savings_pct"] >= 1 else ""),
+                                          delta_color="off", delta_arrow="off",
+                                          help=PRICING_CAPTION)
+                                with st.expander("Cost breakdown"):
+                                    st.markdown(f"- Compute: **{money(cost['compute'])}**\n- Storage: **{money(cost['storage'])}**\n"
+                                                f"- Extra IOPS: **{money(cost['iops'])}**\n- Internet egress: **{money(cost['egress'])}**\n- Per month, {ha_option.split(' (')[0].lower()}")
+                                    for n_ in cost["notes"]:
+                                        st.caption(n_)
+                                    st.caption(PRICING_CAPTION)
                             st.progress(n_given / 6, text=f"Sizing uses {n_given} of 6 measured inputs. The rest are default estimates.")
                             if n_given:
                                 b, a = baseline_rec, azure_rec

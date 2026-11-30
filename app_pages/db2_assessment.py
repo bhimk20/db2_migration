@@ -8,6 +8,7 @@ from collections import Counter
 import pandas as pd
 import streamlit as st
 
+from app_pages.pricing_ui import PRICING_CAPTION, cost_for, money, pricing_controls
 from core.azure_recommender import recommend_options
 from core.dataset_loader import convert_df_to_excel_bytes
 from app_pages.db2_connection import connection_form
@@ -195,6 +196,7 @@ with st.container(border=True):
     except ValueError as exc:
         st.error(str(exc))
         st.stop()
+    region, price_model = pricing_controls("db2")
     options = recommend_options(is_production=is_prod, **dict(view["recommender_kwargs"]))
     balanced = options["balanced"]["rec"]
     head.caption(f"Sized for {view['label']} · "
@@ -212,6 +214,10 @@ with st.container(border=True):
             st.markdown(f"`{s['sku']}`")
             st.markdown(f"{s['vcpus']} vCores · {s['memory_gib']} GiB RAM")
             st.markdown(f"{o['target_storage_gib']:,} GiB storage · {o['effective_iops']:,.0f} IOPS")
+            c_ = cost_for(o, region, price_model, warn=name == "balanced")
+            if c_:
+                st.markdown(f"**~{money(c_['monthly'])} / month**")
+    st.caption(PRICING_CAPTION)
     st.caption("Same sizing at three CPU targets. Conservative leaves the most headroom, Lean the least. "
                "Target peak CPU is how busy the Azure server may get at the observed peak.")
 
@@ -228,9 +234,11 @@ for item in database_recommendations(res, is_prod):
         continue
     for label, opt in item["options"].items():
         r_, s_ = opt["rec"], opt["rec"]["recommended_sku"]
+        c_ = cost_for(r_, region, price_model, warn=False)
         rows.append({"Database": item["database"], "Option": label, "Target peak CPU": f"{opt['target_cpu_utilization']:.0%}",
                      "SKU": s_["sku"], "vCores": s_["vcpus"], "RAM (GiB)": s_["memory_gib"],
-                     "Storage (GiB)": r_["target_storage_gib"], "IOPS": r_["effective_iops"], "Error": ""})
+                     "Storage (GiB)": r_["target_storage_gib"], "IOPS": r_["effective_iops"],
+                     f"Monthly cost ({region}, CAD)": round(c_["monthly"], 2) if c_ else None, "Error": ""})
 options_df = pd.DataFrame(rows)
 
 # Six headline numbers, above the tabs so they stay in view on every tab.
