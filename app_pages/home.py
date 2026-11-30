@@ -317,6 +317,16 @@ else:
             status = app_info.get("Install Status", "Unknown")
             arch = app_info.get("Architecture type", "N/A")
 
+            # App Title & Metadata Card
+            with st.container(border=True):
+                st.subheader(f"{selected_app_num}: {app_name}")
+                col_m1, col_m2, col_m3, col_m4, col_m5 = st.columns(5)
+                col_m1.markdown(f"**Environment**\n\n`{env}`")
+                col_m2.markdown(f"**Criticality**\n\n`{crit}`")
+                col_m3.markdown(f"**Owner**\n\n{owner}")
+                col_m4.markdown(f"**Status**\n\n`{status}`")
+                col_m5.markdown(f"**Architecture**\n\n`{arch}`")
+
             # Servers: sizing is done for one domain at a time
             if not servers_df.empty:
                 k = selected_app_num
@@ -587,7 +597,7 @@ else:
                 ss["wiz_step"] = step - 1
                 st.rerun()
             if step < len(WIZ_STEPS) and nav_next.button(
-                    f"Next: {WIZ_STEPS[step][0]}", type="primary", icon=":material/arrow_forward:",
+                    WIZ_STEPS[step], type="primary", icon=":material/arrow_forward:",
                     width="stretch", key="wiz_next", disabled=not can_next):
                 ss["wiz_step"] = step + 1
                 st.rerun()
