@@ -396,6 +396,17 @@ def get_table_ddl(src: Db2Source, schema: str, table: str) -> str:
     return format_table_ddl(schema, table, cols, cons, fks, idx)
 
 
+def collect_columns(src: Db2Source, schema: Optional[str] = None) -> pd.DataFrame:
+    """Every column of every table (views excluded) in one schema, or in all user schemas when `schema` is empty."""
+    scope = f"c.tabschema={_lit(schema)}" if schema else f"c.tabschema {_USER_SCHEMAS}"
+    rows = run_sql(src, ["c.tabschema", "c.tabname", "c.colname", "c.typename", "c.length", "c.scale", "c.codepage",
+                         "c.nulls", "c.identity", "coalesce(c.generated,'')"],
+                   f"from syscat.columns c join syscat.tables t on t.tabschema=c.tabschema and t.tabname=c.tabname "
+                   f"where t.type='T' and {scope} order by c.tabschema, c.tabname, c.colno")
+    cols = ["schema", "table", "column", "db2_type", "length", "scale", "codepage", "nulls", "identity", "generated"]
+    return pd.DataFrame([r[:10] for r in rows if len(r) >= 10], columns=cols)
+
+
 def list_containers() -> List[str]:
     """Running docker containers whose image looks like Db2 (empty when docker is missing or stopped)."""
     try:

@@ -40,13 +40,17 @@ app_pages/
   db2_connection.py  Shared page header, top-right connection popup and database/schema bar
   db2_explorer.py    DB2 object inventory (tables, views, stored procedures)
   db2_assessment.py  DB2 sizing metrics, findings and Azure recommendation
+  pricing_ui.py      Shared region / pricing-model widgets and cost helpers (not a page)
+  pg_mapping.py      Target PostgreSQL column type for every column of every Db2 table
 core/
+  azure_pricing.py      Live CAD prices from the Azure Retail Prices API (cached 24 h in ~/.db2_migration/pricing)
   azure_recommender.py  Sizing engine (SKU catalog, IOPS caps, rules)
   app_lookup.py         Application -> server lookup and Excel report
   dataset_loader.py     File loading, column-based schema detection, required-column check
   db2_jobs.py           Background assessment jobs, cached in ~/.db2_migration/db2
   db2_metrics.py        Db2 collector (docker exec or ibm_db) and analyzer
   db2_scope.py          Schema / database / all-databases views
+  pg_types.py           Db2 -> PostgreSQL column type mapping and CREATE TABLE text
   path_manager.py       Saved local paths (stored in ~/.db2_migration/)
   schemas.py            Dataset schemas: used columns, detection scoring, required columns
   sample_data.py        Synthetic sample data generator
@@ -110,3 +114,7 @@ docker run -itd --name db2 --cap-add=IPC_LOCK --cap-add=IPC_OWNER --shm-size=1g 
 Light theme with an Azure blue accent (`.streamlit/config.toml`; restart Streamlit after editing it). Primary actions (Connect, Load files, Look up) are solid blue. Other buttons are color-coded by label: blue for refresh and test, red for clear and disconnect, green for downloads, orange for retry. Charts use a blue, teal, green, orange, red palette. Streamlit's theme cannot recolor secondary button backgrounds, so those stay white.
 
 The Assessment page shows the Azure PostgreSQL recommendation as three option cards (Conservative 50%, Balanced 65% default, Lean 80% target peak CPU), a six-metric strip, and tabs for Overview, Databases, Workload, Storage and Findings. Long runs show live progress and the page stays usable.
+
+## To do
+
+- Price backup storage in the cost estimate (free up to the provisioned size, billed above it; needs retention days and daily change inputs).
