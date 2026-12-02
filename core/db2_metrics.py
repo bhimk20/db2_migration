@@ -16,13 +16,17 @@ Catalog collectors (`collect_static`, `collect_objects`) cover every user schema
 grouped by schema (`*_by_schema` dicts and a leading `schema` column); system schemas are skipped (`USER_SCHEMA_SQL`).
 """
 
+import importlib.util
 import os
 import re
 import shlex
 import shutil
+import site
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -95,7 +99,82 @@ def _run_docker(src: Db2Source, sql: str) -> List[List[str]]:
     return [line.rstrip().split(SEP) for line in out.splitlines() if line.strip()]
 
 
+_WINDOWS_CLIDRIVER_READY = False
+_WINDOWS_DLL_HANDLES: List[Any] = []
+
+
+def _prepare_windows_clidriver() -> None:
+    """Ensure bundled IBM clidriver, CRT, and GSKit DLL dirs are discoverable on Windows."""
+    global _WINDOWS_CLIDRIVER_READY
+    if sys.platform != "win32" or _WINDOWS_CLIDRIVER_READY:
+        return
+    _WINDOWS_CLIDRIVER_READY = True
+
+    candidates: List[Path] = []
+    for env_var in ("IBM_DB_HOME", "DB2_CLI_DRIVER_INSTALL_PATH"):
+        val = os.environ.get(env_var, "").strip()
+        if val:
+            candidates.append(Path(val))
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "clidriver")
+    try:
+        spec = importlib.util.find_spec("ibm_db")
+    except ValueError:
+        spec = None
+    if spec and spec.origin:
+        origin_dir = Path(spec.origin).resolve().parent
+        candidates.extend([origin_dir / "clidriver", origin_dir.parent / "clidriver"])
+    site_dirs: List[str] = []
+    if hasattr(site, "getsitepackages"):
+        site_dirs.extend(site.getsitepackages())
+    if hasattr(site, "getusersitepackages"):
+        site_dirs.append(site.getusersitepackages())
+    for base in site_dirs:
+        candidates.append(Path(base) / "clidriver")
+
+    dll_dirs: List[Path] = []
+    seen_roots = set()
+    for root in candidates:
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        if resolved in seen_roots or not resolved.is_dir():
+            continue
+        seen_roots.add(resolved)
+        bin_dir = resolved / "bin"
+        if not bin_dir.is_dir():
+            continue
+        dll_dirs.append(bin_dir)
+        icc_dir = bin_dir / "icc64"
+        if icc_dir.is_dir():
+            dll_dirs.append(icc_dir)
+        for crt_dir in sorted(bin_dir.glob("*.CRT")):
+            if crt_dir.is_dir():
+                dll_dirs.append(crt_dir)
+
+    current_path = os.environ.get("PATH", "")
+    path_parts = [p for p in current_path.split(os.pathsep) if p]
+    path_norm = {os.path.normcase(os.path.normpath(p)) for p in path_parts}
+    append: List[str] = []
+    for d in dll_dirs:
+        d_str = str(d)
+        if hasattr(os, "add_dll_directory"):
+            try:
+                _WINDOWS_DLL_HANDLES.append(os.add_dll_directory(d_str))
+            except OSError:
+                pass
+        d_norm = os.path.normcase(os.path.normpath(d_str))
+        if d_norm not in path_norm:
+            path_norm.add(d_norm)
+            append.append(d_str)
+    if append:
+        os.environ["PATH"] = os.pathsep.join(path_parts + append)
+
+
 def _run_driver(src: Db2Source, sql: str) -> List[List[str]]:
+    _prepare_windows_clidriver()
     try:
         import ibm_db_dbi  # type: ignore
     except ImportError as exc:  # pragma: no cover
@@ -105,7 +184,11 @@ def _run_driver(src: Db2Source, sql: str) -> List[List[str]]:
     try:
         conn = ibm_db_dbi.connect(dsn, "", "")
     except Exception as exc:  # noqa: BLE001 - driver errors (ibm_db_dbi.Error and friends) become Db2Error
-        raise Db2Error(f"Cannot connect to {src.host}:{src.port}/{src.database}: {str(exc).strip()[:400]}") from exc
+        msg = f"Cannot connect to {src.host}:{src.port}/{src.database}: {str(exc).strip()[:400]}"
+        if sys.platform == "win32" and "SQL1042C" in msg:
+            msg += (" (Windows: ensure clidriver/bin and clidriver/bin/amd64.VC12.CRT are on PATH, "
+                    "or install the Microsoft Visual C++ Redistributable x64.)")
+        raise Db2Error(msg) from exc
     try:
         cur = conn.cursor()
         cur.execute(sql)
