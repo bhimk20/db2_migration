@@ -6,12 +6,14 @@ showWidgetBorder = true
 showSidebarBorder = true
 baseRadius = "6px"
 buttonRadius = "6px"
+paddingTop = "1.5rem"
+paddingBottom = "3rem"
 font = "'Inter':https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap"
 codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
 codeFontSize = "0.875rem"
 baseFontSize = 14
 baseFontWeight = 400
-headingFontSizes = ["36px", "30px", "24px", "20px", "16px", "14px"]
+headingFontSizes = ["28px", "22px", "18px", "16px", "14px", "12px"]
 headingFontWeights = [600, 600, 600, 600, 600, 600]
 linkUnderline = true
 
@@ -68,6 +70,9 @@ chartCategoricalColors = ["#4CC2FF", "#2DD4BF", "#4ADE80", "#FB923C", "#F87171",
 dataframeBorderColor = "#27272A"
 dataframeHeaderBackgroundColor = "#18181B"
 dataframeHeaderTextColor = "#FAFAFA"
+
+[theme.sidebar]
+paddingTop = "1rem"
 
 [theme.light.sidebar]
 backgroundColor = "#FAFAFA"

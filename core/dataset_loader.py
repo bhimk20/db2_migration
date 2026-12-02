@@ -184,5 +184,10 @@ def convert_df_to_excel_bytes(dfs_dict):
         for sheet_name, df in dfs_dict.items():
             safe_name = str(sheet_name)[:31].replace(":", "_").replace("/", "_").replace("\\", "_")
             df.to_excel(writer, sheet_name=safe_name, index=False)
+            ws = writer.sheets[safe_name]
+            ws.freeze_panes = "A2"
+            for col in ws.columns:
+                max_len = max((len(str(cell.value or "")) for cell in col), default=0)
+                ws.column_dimensions[col[0].column_letter].width = min(max(max_len + 3, 14), 55)
     output.seek(0)
     return output.getvalue()

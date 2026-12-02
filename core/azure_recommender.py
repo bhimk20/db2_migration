@@ -430,53 +430,60 @@ def recommend_options(**kwargs) -> Dict[str, Dict[str, Any]]:
 def generate_azure_markdown_report(
     app_info: Dict[str, Any],
     servers_df: Any,
-    azure_rec: Dict[str, Any]
+    azure_rec: Dict[str, Any],
+    cost_info: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Generates a clean Markdown executive sizing brief for documentation or ticket attachment."""
+    """Generates a concise, scannable Markdown sizing brief."""
     sku = azure_rec.get("recommended_sku", {})
     reasoning = azure_rec.get("reasoning", {})
     compute = reasoning.get("compute_sizing", {})
     app_num = app_info.get("Application Number", "Unknown")
     app_name = app_info.get("Name", "Unknown")
-    warning = ""
+    env = app_info.get("Environment", "N/A")
+    crit = app_info.get("Business criticality", "N/A")
+    owner = app_info.get("IT Application owner", "N/A")
+
+    extra_iops = azure_rec.get("extra_iops_to_buy", 0) or 0
+    iops_note = f"+{extra_iops:,} extra paid IOPS, VM-capped" if extra_iops else "free tier, VM-capped"
+    ha_mode = "Zone-redundant HA" if azure_rec.get("ha_enabled") else "Standalone (no HA)"
+
+    rows = [
+        ("Target SKU", f"`{sku.get('sku', '')}` ({sku.get('tier', '')}, {sku.get('family', '')})"),
+        ("Compute", f"{sku.get('vcpus', 0)} vCPUs / {sku.get('memory_gib', 0)} GiB RAM ({compute.get('headroom_label', 'source RAM')})"),
+        ("Storage", f"{azure_rec.get('target_storage_gib', 0):,} GiB (+30% MVCC/WAL headroom)"),
+        ("IOPS", f"{azure_rec.get('effective_iops', 0):,} ({iops_note})"),
+        ("High Availability", ha_mode),
+        ("Source Footprint", f"{azure_rec.get('source_vcpus', 0):.0f} vCPU / {azure_rec.get('source_ram_gb', 0):.1f} GB RAM / {azure_rec.get('source_disk_gb', 0):.1f} GB Disk"),
+    ]
+    if cost_info and cost_info.get("monthly") is not None:
+        rows.append(("Est. Monthly Cost", f"~${cost_info['monthly']:,.0f} CAD/mo ({cost_info.get('region', '')}, {cost_info.get('model', '')})"))
+    if azure_rec.get("connections"):
+        conn = azure_rec["connections"]
+        rows.append(("Connections", f"{conn['clients']:,} / {conn['usable']:,} usable ({conn['message']})"))
+
+    table = "\n".join(f"| **{k}** | {v} |" for k, v in rows)
+    warnings = []
     if azure_rec.get("capacity_warning"):
-        warning += f"\n> **Capacity warning.** {azure_rec['capacity_warning']}\n"
+        warnings.append(f"> **Capacity warning:** {azure_rec['capacity_warning']}")
     if sku.get("tier") == "Burstable":
-        warning += "\n> **Dev/test only.** Burstable is not supported for production. Stop the server off-hours.\n"
+        warnings.append("> **Dev/test only:** Burstable is not supported for production; stop off-hours.")
+    warn_block = ("\n" + "\n".join(warnings) + "\n") if warnings else ""
 
-    md = f"""# Azure Sizing Recommendation: {app_num} - {app_name}
+    notes = [
+        f"- **Tier:** {sku.get('tier', '')} selected for {env} ({crit}).",
+        f"- **Compute:** Sized to {sku.get('vcpus', 0)} vCPUs / {sku.get('memory_gib', 0)} GiB RAM ({compute.get('headroom_label', 'source RAM')}).",
+        f"- **Storage:** {azure_rec.get('target_storage_gib', 0):,} GiB includes +30% MVCC/WAL headroom.",
+        f"- **HA:** {ha_mode}.",
+    ]
 
-## 1. Executive Summary & Target Cloud Architecture
-* **Target Cloud Service:** Azure Database for PostgreSQL - Flexible Server
-* **Recommended Target SKU:** `{sku.get('sku', '')}` ({sku.get('vcpus', 0)} vCPUs, {sku.get('memory_gib', 0)} GiB RAM)
-* **Compute Tier:** **{sku.get('tier', '')}** ({sku.get('family', '')})
-* **Target Provisioned Storage:** **{azure_rec.get('target_storage_gib', 0):,} GiB** (incorporates +30% MVCC/WAL headroom)
-* **High Availability Mode:** **{reasoning.get('high_availability', {}).get('mode', '')}**
-* **IOPS (Premium SSD v2 free tier, capped by VM):** {azure_rec.get('effective_iops', 0):,} IOPS
-{warning}
----
-
-## 2. Workload & Sizing Context
-* **Application Number:** {app_num}
-* **Application Name:** {app_name}
-* **Environment:** {app_info.get('Environment', 'N/A')}
-* **Business Criticality:** {app_info.get('Business criticality', 'N/A')}
-* **Application Owner:** {app_info.get('IT Application owner', 'N/A')}
-* **Filtered Source Footprint:** {azure_rec.get('source_vcpus', 0):.0f} Cores | {azure_rec.get('source_ram_gb', 0):.1f} GB RAM | {azure_rec.get('source_disk_gb', 0):.1f} GB Disk
-
----
-
-## 3. Architectural Reasoning & Justifications
-### 1. Compute Tier Selection Rationale
-{reasoning.get('tier_selection', {}).get('justification', '')}
-
-### 2. Compute & Memory Sizing Rationale ({compute.get('headroom_label', '')})
-{compute.get('justification', '')}
-
-### 3. Storage Sizing & MVCC Bloat Headroom (+30%)
-{reasoning.get('storage_sizing', {}).get('justification', '')}
-
-### 4. High Availability & Resilience Architecture
-{reasoning.get('high_availability', {}).get('justification', '')}
-"""
-    return md
+    return (
+        f"# {app_num} — {app_name}\n\n"
+        f"Azure Database for PostgreSQL Flexible Server · {env} · {crit} · Owner: {owner}\n"
+        f"{warn_block}\n"
+        f"| Item | Recommendation |\n"
+        f"| --- | --- |\n"
+        f"{table}\n\n"
+        f"## Sizing Notes\n"
+        + "\n".join(notes)
+        + "\n"
+    )

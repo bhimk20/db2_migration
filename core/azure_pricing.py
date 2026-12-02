@@ -165,9 +165,4 @@ MODELS_REV = {v: k for k, v in MODELS.items()}
 
 def load_prices(region: str) -> Dict[str, Any]:
     """Parsed prices of one region (fetch_prices + parse_prices)."""
-    prices = parse_prices(fetch_prices(region))
-    try:
-        prices["egress"] = parse_prices(fetch_prices(region, service=BANDWIDTH))["egress"]
-    except PricingError:
-        pass   # egress stays unpriced; the rest of the estimate is still valid
-    return prices
+    return parse_prices(fetch_prices(region))

@@ -294,7 +294,8 @@ def db_breakdown(result: Dict[str, Any]) -> pd.DataFrame:
     return df
 
 
-def database_recommendations(result: Dict[str, Any], is_production: bool = False) -> List[Dict[str, Any]]:
+def database_recommendations(result: Dict[str, Any], is_production: bool = False,
+                             consider_workload: bool = True) -> List[Dict[str, Any]]:
     """One entry per database: its own sizing options, from its own static data and sampled workload.
 
     Each entry is {"database", "error", "options"}; options is recommend_options() output, or None
@@ -305,7 +306,10 @@ def database_recommendations(result: Dict[str, Any], is_production: bool = False
         item: Dict[str, Any] = {"database": name, "error": entry.get("error") or "", "options": None}
         if entry.get("static") is not None:
             try:
-                kw = scope_view(result, name, "", "database")["recommender_kwargs"]
+                kw = dict(scope_view(result, name, "", "database")["recommender_kwargs"])
+                if not consider_workload:
+                    for k in ("peak_cpu_pct", "peak_iops", "client_connections"):
+                        kw.pop(k, None)
                 item["options"] = recommend_options(is_production=is_production, **kw)
             except Exception as exc:
                 item["error"] = str(exc) or type(exc).__name__

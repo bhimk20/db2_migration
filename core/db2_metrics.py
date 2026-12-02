@@ -89,8 +89,8 @@ def _run_docker(src: Db2Source, sql: str) -> List[List[str]]:
     cmd = [container_cli(), "exec", src.container, "su", "-", src.instance_user, "-c", script]
     proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=120)
     out = proc.stdout.strip()
-    # db2 -x exit code 1 = "no rows"; >=2 = error
-    if proc.returncode >= 2 or "SQL0" in out[:20] or "SQL1" in out[:20]:
+    # db2 -x exit code 1 = "no rows"; >=2 = error; nonzero with stderr and empty stdout = docker/exec failure
+    if proc.returncode >= 2 or (proc.returncode != 0 and not out and proc.stderr.strip()) or "SQL0" in out[:20] or "SQL1" in out[:20]:
         raise Db2Error((out or proc.stderr).strip()[:500])
     return [line.rstrip().split(SEP) for line in out.splitlines() if line.strip()]
 
@@ -428,20 +428,22 @@ def list_databases(src: Db2Source) -> List[str]:
         proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
         raise Db2Error(f"Cannot reach container '{src.container}': {exc}") from exc
-    if proc.returncode >= 2 and not proc.stdout.strip():
+    if proc.returncode != 0 and not proc.stdout.strip():
         raise Db2Error((proc.stderr or f"{container_cli()} exec failed").strip()[:300])
     names, alias, local = [], None, False
-    for line in proc.stdout.splitlines() + ["Database 0 entry:"]:
+    for raw_line in proc.stdout.splitlines() + ["Database 0 entry:"]:
+        line = raw_line.strip()
+        if line.startswith("Database ") and line.endswith("entry:"):
+            if alias and local and alias not in names:
+                names.append(alias)
+            alias, local = None, False
+            continue
         key, _, val = line.partition("=")
         key, val = key.strip(), val.strip()
         if key == "Database alias":
             alias = val
         elif key == "Directory entry type":
-            local = val.lower() == "indirect"
-        elif line.startswith("Database ") and line.rstrip().endswith("entry:"):
-            if alias and local and alias not in names:
-                names.append(alias)
-            alias, local = None, False
+            local = val.lower() in ("indirect", "home")
     return sorted(names)
 
 

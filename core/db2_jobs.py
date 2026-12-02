@@ -39,7 +39,7 @@ class Job:
     error: str = ""
     started: float = 0.0
     finished: float = 0.0
-    sample_on: bool = True
+    sample_on: bool = False
     interval_s: int = DEFAULT_INTERVAL_S
     window_s: int = DEFAULT_WINDOW_S
 
@@ -203,7 +203,7 @@ def _run(job: Job, src: Db2Source, databases: List[str], mode: str = "full", pri
         job.status, job.error, job.finished = "error", str(exc) or type(exc).__name__, time.time()
 
 
-def start_assessment(src: Db2Source, databases: Optional[List[str]] = None, sample_on: bool = True,
+def start_assessment(src: Db2Source, databases: Optional[List[str]] = None, sample_on: bool = False,
                      interval_s: int = DEFAULT_INTERVAL_S, window_s: int = DEFAULT_WINDOW_S,
                      force: bool = False, mode: str = "full") -> Job:
     """Start a background assessment of the instance unless one is running, or a finished one exists and `force` is off."""
@@ -230,3 +230,48 @@ def start_assessment(src: Db2Source, databases: Optional[List[str]] = None, samp
     worker_src = Db2Source(**vars(src))
     threading.Thread(target=_run, args=(job, worker_src, dbs, mode, prior), daemon=True, name=f"db2-{key}").start()
     return job
+
+
+def delete_samples(src: Db2Source, sample_ids: List[int], database: Optional[str] = None) -> None:
+    """Remove specific sample intervals (by `sample` id) from the cached job and persist to disk."""
+    if not sample_ids:
+        return
+    ids = set(int(x) for x in sample_ids)
+    key = job_key(src)
+    with _LOCK:
+        job = _JOBS.get(key) or _load(key)
+        if not job or not job.result:
+            return
+        dbs = job.result.get("databases") or {}
+        targets = [database] if database else list(dbs.keys())
+        for db in targets:
+            entry = dbs.get(db)
+            df = entry.get("sampled") if entry else None
+            if df is None or not len(df):
+                continue
+            attrs = dict(df.attrs)
+            if "sample" in df.columns:
+                kept = df[~df["sample"].isin(ids)].copy()
+            else:
+                kept = df.drop(index=[i for i in ids if i in df.index]).copy()
+            if len(kept):
+                kept.attrs.update(attrs)
+                entry["sampled"] = kept.reset_index(drop=True)
+            else:
+                entry["sampled"] = None
+        _save(job)
+
+
+def clear_samples(src: Db2Source, database: Optional[str] = None) -> None:
+    """Clear all sampled workload rows from the cached job (keeping static/objects) and persist to disk."""
+    key = job_key(src)
+    with _LOCK:
+        job = _JOBS.get(key) or _load(key)
+        if not job or not job.result:
+            return
+        dbs = job.result.get("databases") or {}
+        targets = [database] if database else list(dbs.keys())
+        for db in targets:
+            if db in dbs:
+                dbs[db]["sampled"] = None
+        _save(job)
