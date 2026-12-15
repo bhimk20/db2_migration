@@ -225,6 +225,12 @@ def lookup_application(app_number, datasets):
                 in_use_disk_gb = alloc_disk_gb  # In-use usually not reported in CMDB
                 if not s["OS"] and pd.notna(cmdb_match.get("os")):
                     s["OS"] = str(cmdb_match.get("os"))
+                cpu_parts = [
+                    normalize_str(cmdb_match.get(col, ""))
+                    for col in ("cpu_manufacturer", "cpu_name", "cpu_type", "manufacturer", "model_id")
+                    if col in cmdb_match and normalize_str(cmdb_match.get(col, ""))
+                ]
+                s["CPU Model"] = " ".join(dict.fromkeys(cpu_parts))
 
         enriched_servers.append({
             "Server FQDN": s["Server FQDN"],
@@ -232,6 +238,7 @@ def lookup_application(app_number, datasets):
             "Environment": s["Environment"],
             "Virtual": s["Virtual"],
             "OS": s["OS"],
+            "CPU Model": s.get("CPU Model", ""),
             "vCPUs": cpus,
             "RAM (GB)": ram_gb,
             "Allocated Disk (GB)": alloc_disk_gb,
@@ -251,6 +258,7 @@ def lookup_application(app_number, datasets):
             "Total In-Use Disk (GB)": round(servers_df["In-Use Disk (GB)"].sum(), 1),
             "Virtual Servers": int((servers_df["Virtual"].str.lower() == "true").sum()),
             "Physical Servers": int((servers_df["Virtual"].str.lower() != "true").sum()),
+            "Source CPU Profile": summarize_source_cpu_profile(servers_df),
         }
     else:
         rollup = {
@@ -261,79 +269,124 @@ def lookup_application(app_number, datasets):
             "Total In-Use Disk (GB)": 0.0,
             "Virtual Servers": 0,
             "Physical Servers": 0,
+            "Source CPU Profile": summarize_source_cpu_profile(servers_df),
         }
 
     return app_info, servers_df, rollup
 
 
-def generate_app_excel_bytes(app_info, servers_df, rollup, azure_rec=None, **kwargs):
-    """Generates a formatted Excel report for a single application, including Azure recommendation if available."""
-    import io
-    output = io.BytesIO()
+def summarize_source_cpu_profile(servers_df: pd.DataFrame) -> dict:
+    """Extracts source CPU platform signals (IBM Power/AIX, SPARC, x86_64, physical count, models)."""
+    if servers_df is None or servers_df.empty:
+        return {"detected_platform": "Unknown", "models": [], "physical_count": 0}
+    os_vals = servers_df["OS"].fillna("").astype(str).tolist() if "OS" in servers_df.columns else []
+    model_vals = servers_df["CPU Model"].fillna("").astype(str).tolist() if "CPU Model" in servers_df.columns else []
+    virt_vals = servers_df["Virtual"].fillna("").astype(str).str.lower().tolist() if "Virtual" in servers_df.columns else []
+    combined = " ".join(os_vals + model_vals).lower()
+    if any(k in combined for k in ("aix", "power7", "power8", "power9", "power10", "ppc64", "ibm power", "pseries")):
+        platform = "IBM Power / AIX"
+    elif any(k in combined for k in ("sparc", "solaris")):
+        platform = "SPARC"
+    elif any(k in combined for k in ("x86", "x64", "xeon", "epyc", "intel", "amd", "linux", "rhel", "red hat", "ubuntu", "suse", "windows", "vmware")):
+        platform = "x86_64"
+    else:
+        platform = "Unknown"
+    models = sorted({m.strip() for m in model_vals if m.strip()})
+    physical_count = sum(1 for v in virt_vals if v and v != "true")
+    return {
+        "detected_platform": platform,
+        "models": models,
+        "physical_count": physical_count,
+    }
 
-    # Format app_info and rollup as a clean vertical table
-    summary_rows = []
-    summary_rows.append({"Category": "Lookup", "Property": "Application Number", "Value": app_info.get("Application Number", "")})
-    summary_rows.append({"Category": "Lookup", "Property": "Application Name", "Value": app_info.get("Name", "")})
-    summary_rows.append({"Category": "Context", "Property": "Environment", "Value": app_info.get("Environment", "N/A")})
-    summary_rows.append({"Category": "Context", "Property": "Business Criticality", "Value": app_info.get("Business criticality", "N/A")})
-    summary_rows.append({"Category": "Context", "Property": "Install Status", "Value": app_info.get("Install Status", "N/A")})
-    summary_rows.append({"Category": "Context", "Property": "IT Owner", "Value": app_info.get("IT Application owner", "N/A")})
-    summary_rows.append({"Category": "Context", "Property": "Architecture Type", "Value": app_info.get("Architecture type", "N/A")})
-    
-    summary_rows.append({"Category": "Hardware Rollup", "Property": "Total Servers", "Value": rollup.get("Total Servers", 0)})
-    summary_rows.append({"Category": "Hardware Rollup", "Property": "Virtual Servers (VMs)", "Value": rollup.get("Virtual Servers", 0)})
-    summary_rows.append({"Category": "Hardware Rollup", "Property": "Physical Servers (Bare-Metal)", "Value": rollup.get("Physical Servers", 0)})
-    summary_rows.append({"Category": "Hardware Rollup", "Property": "Total vCPUs / Cores", "Value": rollup.get("Total vCPUs", 0)})
-    summary_rows.append({"Category": "Hardware Rollup", "Property": "Total RAM (GB)", "Value": rollup.get("Total RAM (GB)", 0.0)})
-    summary_rows.append({"Category": "Hardware Rollup", "Property": "Total Allocated Disk (GB)", "Value": rollup.get("Total Allocated Disk (GB)", 0.0)})
-    summary_rows.append({"Category": "Hardware Rollup", "Property": "Total Consumed/In-Use Disk (GB)", "Value": rollup.get("Total In-Use Disk (GB)", 0.0)})
 
-    summary_df = pd.DataFrame(summary_rows)
+def generate_app_excel_bytes(
+    app_info,
+    servers_df,
+    rollup,
+    azure_rec=None,
+    cost_info=None,
+    options=None,
+    option_costs=None,
+    region="",
+    price_model="",
+    target_label="Azure Database for PostgreSQL Flexible Server",
+    catalog_source="",
+    **kwargs,
+):
+    """Generates a concise, table-first Excel sizing report matching DB2 assessment."""
+    from core.dataset_loader import convert_df_to_excel_bytes
 
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        if azure_rec:
-            # 1. Primary Sheet: Azure Target Recommendation & Justifications
-            sku = azure_rec.get("recommended_sku", {})
-            reasoning = azure_rec.get("reasoning", {})
-            
-            rec_rows = [
-                {"Category": "Application Context", "Attribute": "Application Number", "Specification": str(app_info.get("Application Number", ""))},
-                {"Category": "Application Context", "Attribute": "Application Name", "Specification": str(app_info.get("Name", ""))},
-                {"Category": "Application Context", "Attribute": "Environment", "Specification": str(app_info.get("Environment", "N/A"))},
-                {"Category": "Application Context", "Attribute": "Business Criticality", "Specification": str(app_info.get("Business criticality", "N/A"))},
-                {"Category": "Application Context", "Attribute": "Application Owner", "Specification": str(app_info.get("IT Application owner", "N/A"))},
-                
-                {"Category": "Target Cloud Service", "Attribute": "Service Name", "Specification": "Azure Database for PostgreSQL - Flexible Server"},
-                {"Category": "Target Cloud Service", "Attribute": "Target Engine", "Specification": "PostgreSQL (migrated from IBM Db2)"},
-                
-                {"Category": "Compute Sizing", "Attribute": "Recommended SKU", "Specification": sku.get("sku", "")},
-                {"Category": "Compute Sizing", "Attribute": "Compute Tier", "Specification": f"{sku.get('tier', '')} ({sku.get('family', '')})"},
-                {"Category": "Compute Sizing", "Attribute": "Provisioned vCPUs", "Specification": f"{sku.get('vcpus', 0)} cores (sized from peak CPU if provided, else allocated cores)"},
-                {"Category": "Compute Sizing", "Attribute": "Target Memory", "Specification": f"{sku.get('memory_gib', 0)} GiB (sized from {reasoning.get('compute_sizing', {}).get('headroom_label', 'source RAM')})"},
-                
-                {"Category": "Storage Sizing", "Attribute": "Provisioned Storage", "Specification": f"{azure_rec.get('target_storage_gib', 0):,} GiB (incorporates +30% MVCC/WAL headroom)"},
-                {"Category": "Storage Sizing", "Attribute": "Effective IOPS", "Specification": f"{azure_rec.get('effective_iops', 3000):,} IOPS (Premium SSD v2 free tier, capped by the VM limit)"},
-                
-                {"Category": "High Availability", "Attribute": "Resilience Architecture", "Specification": reasoning.get("high_availability", {}).get("mode", "")},
-                
-                {"Category": "Architectural Justification", "Attribute": "1. Tier Selection Rationale", "Specification": reasoning.get("tier_selection", {}).get("justification", "")},
-                {"Category": "Architectural Justification", "Attribute": "2. Compute Headroom Rationale", "Specification": reasoning.get("compute_sizing", {}).get("justification", "")},
-                {"Category": "Architectural Justification", "Attribute": "3. Storage & MVCC Rationale", "Specification": reasoning.get("storage_sizing", {}).get("justification", "")},
-                {"Category": "Architectural Justification", "Attribute": "4. High Availability Rationale", "Specification": reasoning.get("high_availability", {}).get("justification", "")},
-            ]
-            rec_df = pd.DataFrame(rec_rows)
-            rec_df.to_excel(writer, sheet_name="Azure Sizing Recommendation", index=False)
+    app_num = str(app_info.get("Application Number", "")).strip()
+    app_name = str(app_info.get("Name", "")).strip()
+    app_label = f"{app_num} — {app_name}".strip(" —")
+    env = str(app_info.get("Environment", "N/A"))
+    crit = str(app_info.get("Business criticality", "N/A"))
+    loc = region or (cost_info or {}).get("region", "")
+    model = price_model or (cost_info or {}).get("model", "")
 
-        # 2. Mapped Servers Sheet
-        if not servers_df.empty:
-            servers_df.to_excel(writer, sheet_name="Mapped Host Servers", index=False)
-        else:
-            pd.DataFrame([{"Message": "No host servers mapped in BA-AS-A-SERVER"}]).to_excel(writer, sheet_name="Mapped Host Servers", index=False)
+    export = {}
+    opt_map = options or ({"balanced": {"target_cpu_utilization": 0.65, "rec": azure_rec}} if azure_rec else None)
+    if opt_map:
+        costs = option_costs or {}
+        bal_monthly = costs.get("balanced")
+        if bal_monthly is None and cost_info and cost_info.get("monthly") is not None:
+            bal_monthly = cost_info["monthly"]
 
-        # 3. Application Summary Sheet
-        summary_df.to_excel(writer, sheet_name="App Summary & Hardware Rollup", index=False)
+        rec_rows = []
+        for name, item in opt_map.items():
+            o = item["rec"]
+            s = o.get("recommended_sku", {})
+            monthly = costs.get(name)
+            if monthly is None and name == "balanced" and cost_info:
+                monthly = cost_info.get("monthly")
+            monthly_val = round(monthly, 2) if monthly is not None else None
+            if monthly is not None and bal_monthly is not None:
+                delta_val = 0.0 if name == "balanced" else round(monthly - bal_monthly, 2)
+            else:
+                delta_val = None
+            row = {
+                "Application": app_label,
+                "Target Resource": target_label,
+                "Catalog Source": catalog_source or "Default",
+                "Location": loc,
+                "Pricing": model,
+                "Option": name.title(),
+                "Tier": s.get("tier", ""),
+                "HA": (o.get("reasoning", {}).get("high_availability") or {}).get("mode")
+                or ("Zone-redundant HA" if o.get("ha_enabled") else "Standalone"),
+                "Target peak CPU": f"{item['target_cpu_utilization']:.0%}",
+                "SKU": s.get("sku", ""),
+                "CPU Architecture": s.get("cpu_arch", ""),
+                "Series": s.get("series_gen", ""),
+                "Processor": s.get("processor", ""),
+                "vCores": s.get("vcpus", 0),
+                "RAM (GiB)": s.get("memory_gib", 0),
+                "Storage (GiB)": o.get("target_storage_gib", 0),
+                "Effective IOPS": o.get("effective_iops", 0),
+                "Monthly cost (CAD)": monthly_val,
+                "Delta vs Balanced (CAD/mo)": delta_val,
+            }
+            if o.get("connections"):
+                c = o["connections"]
+                row["Connections"] = f"{c['clients']:,} / {c['usable']:,} usable"
+            if o.get("capacity_warning"):
+                row["Warning"] = o["capacity_warning"]
+            rec_rows.append(row)
+        export["Recommendation"] = pd.DataFrame(rec_rows)
 
-    output.seek(0)
-    return output.getvalue()
+    export["Servers"] = servers_df if not servers_df.empty else pd.DataFrame([{"Message": "No host servers mapped"}])
+    export["App Summary"] = pd.DataFrame([
+        {"Property": "Application", "Value": app_label},
+        {"Property": "Environment", "Value": env},
+        {"Property": "Business Criticality", "Value": crit},
+        {"Property": "IT Owner", "Value": app_info.get("IT Application owner", "N/A")},
+        {"Property": "Location", "Value": loc or "N/A"},
+        {"Property": "Servers (VM / Physical)", "Value": f"{rollup.get('Total Servers', 0)} ({rollup.get('Virtual Servers', 0)} VM / {rollup.get('Physical Servers', 0)} Physical)"},
+        {"Property": "Total Source vCPUs", "Value": rollup.get("Total vCPUs", 0)},
+        {"Property": "Total Source RAM (GB)", "Value": rollup.get("Total RAM (GB)", 0.0)},
+        {"Property": "Allocated Disk (GB)", "Value": rollup.get("Total Allocated Disk (GB)", 0.0)},
+        {"Property": "In-Use Disk (GB)", "Value": rollup.get("Total In-Use Disk (GB)", 0.0)},
+    ])
+    return convert_df_to_excel_bytes(export)
 

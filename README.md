@@ -33,14 +33,16 @@ A file that is missing a required column is **rejected** with an error that name
 ## Project layout
 
 ```
-app.py               Streamlit entry point: page config, sidebar (navigation, dataset status), navigation
+app.py               Streamlit entry point: page config, startup restoration, sidebar, grouped navigation
 app_pages/
-  home.py            Upload, application lookup, sizing recommendation
+  app_sizing.py      Application lookup, workload tuning, and Azure PostgreSQL sizing recommendation
+  dataset_explorer.py Raw dataset explorer, column filters, and statistics
+  dataset_ui.py      Shared dataset loading and status panel (not a page)
   research.py        Guided lessons + full research reference
-  db2_connection.py  Shared page header, top-right connection popup and database/schema bar
+  db2_connection.py  Shared page headers, Db2 connection popup, and database/schema bar
   db2_explorer.py    DB2 object inventory (tables, views, stored procedures)
   db2_assessment.py  DB2 sizing metrics, findings and Azure recommendation
-  pricing_ui.py      Shared region / pricing-model widgets and cost helpers (not a page)
+  pricing_ui.py      Shared region/pricing controls, recommendation cards, and workload measurement inputs (not a page)
   pg_mapping.py      Target PostgreSQL column type for every column of every Db2 table
 core/
   azure_pricing.py      Live CAD prices from the Azure Retail Prices API (cached 24 h in ~/.db2_migration/pricing)
@@ -92,7 +94,9 @@ The bundle contains the code, `docs/` and the theme only. Real exports in `sampl
 
 Two pages share one connection. **DB2 explorer** lists the tables (keys, indexes), views and stored procedures/functions of a schema, with a complexity score per routine (counts of cursors, handlers, dynamic SQL, loops, branches, calls) and a rough rewrite effort. Pick a table, view or routine to read its DDL / SQL; this is fetched on demand, read-only, and never stored with the scan. **DB2 assessment** runs read-only queries (`MON_GET_*`, `ADMIN_GET_TAB_INFO`, `SYSCAT.*`) against a Db2 database, takes counter snapshots to derive peak CPU, IOPS and connections, lists migration risks (XML, VECTOR, MDC, routines) and feeds the sizing engine. For a ready-made test database, `scripts/setup_gsdb.sh [container] [database]` installs IBM's Great Outdoors sample (GS_DB; use schema GOSALES or GOSALESDW). Connect with the status button at the top right of each page (Docker container, no driver needed, or TCP with `pip install ibm_db`): pick the type, press **Test connection**, then **Connect** once the test passes. The database and schema pickers then appear in a bar under the page title. The user needs SYSMON or DBADM. Short samples are a demo only: size production from a representative busy window.
 
-**DB2 assessment.** Click **Not connected** at the top right and connect to a Docker Db2 container (or over TCP with `ibm_db`). One background job reads all databases in the container, and the result stays available across page changes and restarts. Use the scope switch to view it as **Schema**, **Database** or **All databases**. Each database has a storage pie chart showing how its space is used.
+**DB2 assessment.** Click **Not connected** at the top right and connect to a Docker Db2 container (or over TCP with `ibm_db`). One background job reads all databases in the container, and the result stays available across page changes and restarts in `~/.db2_migration/db2`. Use **Size for** (Docker mode) to size a **Schema**, **Database** (default), or **All databases**. Workload sampling defaults to **Off** on initial connect; use **Sampling settings** or **Re-run assessment** in the scope bar to configure/enable sampling or refresh objects, and use **Delete selected** / **Clear all** in the Workload tab to remove outlier samples per database.
+
+**Connection persistence.** Refreshing the browser tab keeps your active Db2 connection and selected database/schema. Closing and restarting the app disconnects automatically and pre-fills your last-used connection details in `~/.db2_migration/db2_connection.json` (passwords are never written to disk).
 
 **Load test.** Start an assessment with a sampling window at least as long as the test, then run `scripts/load_test.sh [container] [duration_s] [profile]` (default 120 s, steady; on Windows `scripts\load_test.bat [container] [duration_s] [profile]`). It runs 2 workers on SAMPLE and 6 on GS_DB (schema GOSALES) inside the container, then cleans up. Profiles: `steady` (default, flat out), `ramp` (workers connect one by one over the whole duration, so load and connections climb) and `burst` (30 s busy, 30 s idle; use 10 s or less per sample). In the **Databases** tab, GS_DB should show clearly higher CPU, IOPS and connections than SAMPLE.
 
@@ -103,7 +107,8 @@ Rules follow `docs/azure_research.md` (Canada Central, Flexible Server, v5 SKUs)
 - **Production switch:** on the Home page the **Production workload** control is **Auto** (production if Environment is "production" or Business criticality is "critical" or "high"), **Production** or **Non-production**. The last two override the data by hand, per application. On the DB2 assessment page it is an on/off switch.
 - **Production:** General Purpose (D-series, 4 GiB/vCore) by default. Memory Optimized (E-series) when the RAM target needs it or the source RAM:vCPU is above 4:1.
 - **Non-production:** Burstable, dev/test only. No HA.
-- **Advanced inputs:** peak CPU %, hot working set, data growth, peak IOPS and connection counts replace default estimates with your measurements.
+- **Advanced inputs:** both **App sizing** and **DB2 assessment** include **Advanced workload measurements (optional)** (peak CPU %, hot working set, memory profile, monthly data growth, peak IOPS, and connection counts) to override default or sampled estimates.
+- **Exports:** both **App sizing** and **DB2 assessment** generate lazy, table-first Excel (`.xlsx`) reports with a `Recommendation` sheet (including **Location**, **Pricing**, SKU specs, monthly cost in CAD, and delta vs. Balanced), frozen headers, and auto-fitted columns. App sizing also exports a concise Markdown sizing brief (`.md`).
 - **Storage:** 12 months of growth +30% MVCC/WAL headroom, 32 GiB minimum. IOPS are the lower of the disk's and the VM's limit.
 
 
@@ -113,7 +118,7 @@ docker run -itd --name db2 --cap-add=IPC_LOCK --cap-add=IPC_OWNER --shm-size=1g 
 
 Light theme with an Azure blue accent (`.streamlit/config.toml`; restart Streamlit after editing it). Primary actions (Connect, Load files, Look up) are solid blue. Other buttons are color-coded by label: blue for refresh and test, red for clear and disconnect, green for downloads, orange for retry. Charts use a blue, teal, green, orange, red palette. Streamlit's theme cannot recolor secondary button backgrounds, so those stay white.
 
-The Assessment page shows the Azure PostgreSQL recommendation as three option cards (Conservative 50%, Balanced 65% default, Lean 80% target peak CPU), a six-metric strip, and tabs for Overview, Databases, Workload, Storage and Findings. Long runs show live progress and the page stays usable.
+Both **DB2 assessment** and **App sizing** show color-coded option cards (Conservative 50% green, Balanced 65% blue default, Lean 80% orange target peak CPU; App sizing shows Balanced alone when Peak CPU % is blank). DB2 assessment also shows a six-metric strip and lazy-loaded tabs for Recommendation, Overview, Databases, Workload, Storage, and Findings. Long runs show live progress and the page stays usable.
 
 ## To do
 

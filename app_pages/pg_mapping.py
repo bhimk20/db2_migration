@@ -52,7 +52,6 @@ with st.expander("How to read this page"):
     )
 
 scope_name = objs["schema"] or "all schemas"
-st.subheader(f"{objs['database']} / {scope_name}")
 conn = (src.database, src.container, src.host, src.port)
 try:
     df = _mapped_columns(src, conn, objs["schema"] or "")
@@ -63,31 +62,38 @@ if df.empty:
     st.caption("No tables in this selection.")
     st.stop()
 
-with st.container(border=True):
-    m = st.columns(5)
-    m[0].metric("Tables", df.groupby(["schema", "table"]).ngroups)
-    m[1].metric("Columns", len(df))
-    for i, r in enumerate(RISKS, start=2):
-        m[i].metric(r.capitalize(), int((df["risk"] == r).sum()))
+summ = (df.groupby(["db2_type", "pg_type", "risk"]).size().rename("columns").reset_index()
+        .sort_values("columns", ascending=False))
+all_ddl = "\n\n".join(generate_pg_ddl(s, t, g.to_dict("records")) for (s, t), g in df.groupby(["schema", "table"]))
+
+with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute"):
+    st.subheader(f"{objs['database']} / {scope_name}")
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.download_button(
+            "Download mapping (.xlsx)",
+            icon=":material/download:",
+            data=lambda: convert_df_to_excel_bytes({"Mapping": df.drop(columns=["nulls", "generated", "codepage"]),
+                                                    "Summary": summ}),
+            file_name=f"pg_mapping_{objs['database']}_{objs['schema'] or 'all'}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        st.download_button(
+            "Download all DDL (.sql)",
+            icon=":material/download:",
+            data=all_ddl,
+            file_name=f"pg_{objs['database']}_{objs['schema'] or 'all'}.sql",
+            mime="text/plain",
+        )
+
+with st.grid(5):
+    st.metric("Tables", df.groupby(["schema", "table"]).ngroups, border=True, height="stretch")
+    st.metric("Columns", len(df), border=True, height="stretch")
+    for r in RISKS:
+        st.metric(r.capitalize(), int((df["risk"] == r).sum()), border=True, height="stretch")
 
 shown_cols = {"column": "Column", "db2_type": "Db2 type", "length": "Length", "scale": "Scale",
               "pg_type": "PostgreSQL type", "nullable": "Nullable", "risk": "Risk", "note": "Note"}
-t_table, t_all, t_sum = st.tabs(["By table", "All tables", "Type summary"])
-
-with t_table:
-    tables = df[["schema", "table"]].drop_duplicates().itertuples(index=False)
-    pairs = [(s, t) for s, t in tables]
-    pick = st.selectbox("Table", range(len(pairs)), format_func=lambda i: f"{pairs[i][0]}.{pairs[i][1]}",
-                        index=None, placeholder="Pick a table...", key="pg_table_pick")
-    if pick is not None:
-        schema, table = pairs[pick]
-        tcols = df[(df["schema"] == schema) & (df["table"] == table)]
-        st.dataframe(tcols[list(shown_cols)].rename(columns=shown_cols), hide_index=True,
-                     alt=f"Columns of {schema}.{table} with Db2 type and PostgreSQL type")
-        ddl = generate_pg_ddl(schema, table, tcols.to_dict("records"))
-        st.code(ddl, language="sql", line_numbers=True)
-        st.download_button("Download .sql", data=ddl, icon=":material/download:", key="pg_one_dl",
-                           file_name=f"{schema}.{table}.pg.sql", mime="text/plain")
+t_all, t_table, t_sum = st.tabs(["All columns", "By table & DDL", "Type summary"])
 
 with t_all:
     c1, c2 = st.columns(2)
@@ -102,9 +108,22 @@ with t_all:
                                                                               **shown_cols}),
                  hide_index=True, alt="All table columns with Db2 type, PostgreSQL type and risk")
 
+with t_table:
+    tables = df[["schema", "table"]].drop_duplicates().itertuples(index=False)
+    pairs = [(s, t) for s, t in tables]
+    pick = st.selectbox("Table", range(len(pairs)), format_func=lambda i: f"{pairs[i][0]}.{pairs[i][1]}",
+                        index=0 if pairs else None, placeholder="Pick a table...", key="pg_table_pick")
+    if pick is not None:
+        schema, table = pairs[pick]
+        tcols = df[(df["schema"] == schema) & (df["table"] == table)]
+        st.dataframe(tcols[list(shown_cols)].rename(columns=shown_cols), hide_index=True,
+                     alt=f"Columns of {schema}.{table} with Db2 type and PostgreSQL type")
+        ddl = generate_pg_ddl(schema, table, tcols.to_dict("records"))
+        st.code(ddl, language="sql", line_numbers=True)
+        st.download_button("Download .sql", data=ddl, icon=":material/download:", key="pg_one_dl",
+                           file_name=f"{schema}.{table}.pg.sql", mime="text/plain")
+
 with t_sum:
-    summ = (df.groupby(["db2_type", "pg_type", "risk"]).size().rename("columns").reset_index()
-            .sort_values("columns", ascending=False))
     st.dataframe(summ.rename(columns={"db2_type": "Db2 type", "pg_type": "PostgreSQL type", "risk": "Risk",
                                       "columns": "Columns"}),
                  hide_index=True, alt="Count of columns per Db2 type and PostgreSQL type")
@@ -112,13 +131,3 @@ with t_sum:
     if len(bad):
         st.caption(f"{int((df['risk'] == REVIEW).sum())} column(s) to review, "
                    f"{int((df['risk'] == MANUAL).sum())} to map by hand.")
-
-all_ddl = "\n\n".join(generate_pg_ddl(s, t, g.to_dict("records")) for (s, t), g in df.groupby(["schema", "table"]))
-d1, d2 = st.columns(2)
-d1.download_button(":green[Download mapping (.xlsx)]", icon=":material/download:", use_container_width=True,
-                   data=lambda: convert_df_to_excel_bytes({"Mapping": df.drop(columns=["nulls", "generated", "codepage"]),
-                                                           "Summary": summ}),
-                   file_name=f"pg_mapping_{objs['database']}_{objs['schema'] or 'all'}.xlsx",
-                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-d2.download_button(":green[Download all DDL (.sql)]", icon=":material/download:", use_container_width=True,
-                   data=all_ddl, file_name=f"pg_{objs['database']}_{objs['schema'] or 'all'}.sql", mime="text/plain")

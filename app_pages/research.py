@@ -10,7 +10,7 @@ from pathlib import Path
 
 import streamlit as st
 
-from app_pages.db2_connection import connection_header
+from app_pages.db2_connection import page_header
 
 RESEARCH_FILE = Path(__file__).resolve().parents[1] / "docs" / "azure_research.md"
 
@@ -750,7 +750,7 @@ def lesson_done(name: str) -> bool:
     return any(k in st.session_state.done for k in QUIZ_KEYS[name])
 
 
-connection_header("Research & guide", "Short lessons that explain how the recommendation is built.")
+page_header("Research & guide", "Short lessons that explain how the recommendation is built.")
 learn_tab, ref_tab = st.tabs([":material/school: Guided lessons", ":material/menu_book: Full reference"])
 
 with learn_tab:

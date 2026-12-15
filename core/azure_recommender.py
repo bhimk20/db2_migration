@@ -75,17 +75,30 @@ def extract_domain_from_fqdn(fqdn: str) -> str:
     return "local"
 
 
-def fit_sku(target_vcpus: int, target_ram_gib: float, tier: str) -> Optional[Dict[str, Any]]:
+def fit_sku(
+    target_vcpus: int,
+    target_ram_gib: float,
+    tier: str,
+    catalog: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
     """Smallest SKU in `tier` meeting both targets, or None if the tier is too small."""
-    skus = sorted((x for x in SKU_CATALOG if x["tier"].lower() == tier.lower()), key=lambda x: (x["vcpus"], x["memory_gib"]))
+    items = catalog if catalog else SKU_CATALOG
+    skus = sorted((x for x in items if x["tier"].lower() == tier.lower()), key=lambda x: (x["vcpus"], x["memory_gib"]))
     return next((x for x in skus if x["vcpus"] >= target_vcpus and x["memory_gib"] >= target_ram_gib), None)
 
 
-def pick_sku(target_vcpus: int, target_ram_gib: float, tier: str, allow_mo: bool = True) -> Dict[str, Any]:
+def pick_sku(
+    target_vcpus: int,
+    target_ram_gib: float,
+    tier: str,
+    allow_mo: bool = True,
+    catalog: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """Best-fit SKU, preferring Memory Optimized when it needs fewer vCPUs than General Purpose."""
-    sku = select_azure_sku(target_vcpus, target_ram_gib, tier)
+    sku = select_azure_sku(target_vcpus, target_ram_gib, tier, catalog=catalog)
     if tier == "General Purpose" and allow_mo:
-        mo, gp = fit_sku(target_vcpus, target_ram_gib, "Memory Optimized"), fit_sku(target_vcpus, target_ram_gib, "General Purpose")
+        mo = fit_sku(target_vcpus, target_ram_gib, "Memory Optimized", catalog=catalog)
+        gp = fit_sku(target_vcpus, target_ram_gib, "General Purpose", catalog=catalog)
         if mo and (gp is None or mo["vcpus"] < gp["vcpus"]):
             return mo
     return sku
@@ -102,12 +115,18 @@ def free_storage_iops(storage_gib: int) -> int:
     return LARGE_DISK_FREE_IOPS if storage_gib >= LARGE_DISK_GIB else BASELINE_FREE_IOPS
 
 
-def select_azure_sku(target_vcpus: int, target_ram_gib: float, preferred_tier: str) -> Dict[str, Any]:
+def select_azure_sku(
+    target_vcpus: int,
+    target_ram_gib: float,
+    preferred_tier: str,
+    catalog: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """
     Selects the best-fit SKU within the preferred tier that satisfies both
     target vCPUs and target RAM. Falls back to other tiers if capacity exceeds the preferred tier.
     """
-    tier_skus = [s for s in SKU_CATALOG if s["tier"].lower() == preferred_tier.lower()]
+    items = catalog if catalog else SKU_CATALOG
+    tier_skus = [s for s in items if s["tier"].lower() == preferred_tier.lower()]
     tier_skus.sort(key=lambda s: (s["vcpus"], s["memory_gib"]))
 
     # Look for matching SKU in chosen tier
@@ -116,13 +135,20 @@ def select_azure_sku(target_vcpus: int, target_ram_gib: float, preferred_tier: s
             return sku
 
     # If exceeding tier, check the whole catalog (General Purpose first, then the rest)
-    all_skus = sorted(SKU_CATALOG, key=lambda s: (s["tier"] == "Burstable", s["vcpus"], s["memory_gib"]))
+    all_skus = sorted(items, key=lambda s: (s["tier"] == "Burstable", s["vcpus"], s["memory_gib"]))
     for sku in all_skus:
         if sku["vcpus"] >= target_vcpus and sku["memory_gib"] >= target_ram_gib:
             return sku
 
     # Fallback to the largest SKU available
     return tier_skus[-1] if tier_skus else all_skus[-1]
+
+
+def _sku_iops_cap(sku: Dict[str, Any]) -> Optional[int]:
+    val = sku.get("max_iops")
+    if val is not None:
+        return int(val)
+    return VM_IOPS_CAP.get(sku["sku"])
 
 
 def recommend_azure_postgresql(
@@ -140,6 +166,7 @@ def recommend_azure_postgresql(
     peak_iops: Optional[float] = None,
     client_connections: Optional[int] = None,
     target_cpu_utilization: float = TARGET_CPU_UTILIZATION,
+    catalog: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Computes Azure Database for PostgreSQL Flexible Server architectural sizing recommendations.
@@ -225,11 +252,12 @@ def recommend_azure_postgresql(
 
     # 5b. Default path only: if the 1.25x RAM headroom alone forces a bigger SKU (e.g. 64 GB x 1.25 = 80 GiB
     # jumps 64 -> 128 GiB), size to source RAM 1:1 instead and say so.
+    active_catalog = catalog if catalog else SKU_CATALOG
     headroom_note = ""
     if not (working_set_gb and working_set_gb > 0) and ram_gb > 0:
-        with_headroom = pick_sku(target_vcpus, target_ram_gib, preferred_tier, not lock_gp)
+        with_headroom = pick_sku(target_vcpus, target_ram_gib, preferred_tier, not lock_gp, catalog=active_catalog)
         floor_ram = round(max(min_ram, ram_gb), 1)
-        at_source = pick_sku(target_vcpus, floor_ram, preferred_tier, not lock_gp)
+        at_source = pick_sku(target_vcpus, floor_ram, preferred_tier, not lock_gp, catalog=active_catalog)
         if with_headroom["memory_gib"] > at_source["memory_gib"]:
             headroom_note = (
                 f" The {MEMORY_HEADROOM_FACTOR}x headroom ({target_ram_gib:.0f} GiB) would have forced "
@@ -242,12 +270,12 @@ def recommend_azure_postgresql(
             ram_basis = "source RAM x 1.0"
 
     # 6. Select SKU
-    recommended_sku = select_azure_sku(target_vcpus, target_ram_gib, preferred_tier)
+    recommended_sku = select_azure_sku(target_vcpus, target_ram_gib, preferred_tier, catalog=active_catalog)
     tier_note = ""
     if preferred_tier == "General Purpose" and not lock_gp:
         # Don't buy extra vCPUs just for RAM: if E-series reaches the targets with fewer vCPUs, use it.
-        mo_sku = fit_sku(target_vcpus, target_ram_gib, "Memory Optimized")
-        gp_sku = fit_sku(target_vcpus, target_ram_gib, "General Purpose")
+        mo_sku = fit_sku(target_vcpus, target_ram_gib, "Memory Optimized", catalog=active_catalog)
+        gp_sku = fit_sku(target_vcpus, target_ram_gib, "General Purpose", catalog=active_catalog)
         if mo_sku and (gp_sku is None or mo_sku["vcpus"] < gp_sku["vcpus"]):
             recommended_sku = mo_sku
             preferred_tier = "Memory Optimized"
@@ -271,11 +299,11 @@ def recommend_azure_postgresql(
     # IOPS: provision peak + 30%, then effective = min(disk, VM cap)
     iops_need = int(math.ceil(peak_iops * 1.3)) if peak_iops and peak_iops > 0 else None
     iops_bump = ""
-    if iops_need and (VM_IOPS_CAP.get(recommended_sku["sku"]) or 10**9) < iops_need:
+    if iops_need and (_sku_iops_cap(recommended_sku) or 10**9) < iops_need:
         bigger = sorted(
-            (x for x in SKU_CATALOG if x["tier"] == recommended_sku["tier"]
+            (x for x in active_catalog if x["tier"] == recommended_sku["tier"]
              and x["vcpus"] >= recommended_sku["vcpus"] and x["memory_gib"] >= recommended_sku["memory_gib"]
-             and VM_IOPS_CAP.get(x["sku"], 0) >= iops_need),
+             and (_sku_iops_cap(x) or 0) >= iops_need),
             key=lambda x: (x["vcpus"], x["memory_gib"]),
         )
         if bigger:
@@ -283,14 +311,14 @@ def recommend_azure_postgresql(
             recommended_sku = bigger[0]
             iops_bump = (
                 f" Peak {peak_iops:,.0f} IOPS + 30% = {iops_need:,} exceeds {old['sku']}'s VM cap "
-                f"({VM_IOPS_CAP.get(old['sku']):,}), so the SKU moved up to {recommended_sku['sku']}."
+                f"({_sku_iops_cap(old):,}), so the SKU moved up to {recommended_sku['sku']}."
             )
     free_iops = free_storage_iops(target_storage_gib)
     extra_iops = 0
     if iops_need and iops_need > free_iops:
         extra_iops = max(0, min(iops_need, 80000, 500 * target_storage_gib) - free_iops)
     disk_iops = free_iops + extra_iops
-    vm_iops_cap = VM_IOPS_CAP.get(recommended_sku["sku"])
+    vm_iops_cap = _sku_iops_cap(recommended_sku)
     effective_iops = min(disk_iops, vm_iops_cap) if vm_iops_cap else disk_iops
     if vm_iops_cap and disk_iops > vm_iops_cap:
         iops_text = (
@@ -430,53 +458,72 @@ def recommend_options(**kwargs) -> Dict[str, Dict[str, Any]]:
 def generate_azure_markdown_report(
     app_info: Dict[str, Any],
     servers_df: Any,
-    azure_rec: Dict[str, Any]
+    azure_rec: Dict[str, Any],
+    cost_info: Optional[Dict[str, Any]] = None,
+    target_label: str = "Azure Database for PostgreSQL Flexible Server",
+    catalog_source: str = "",
 ) -> str:
-    """Generates a clean Markdown executive sizing brief for documentation or ticket attachment."""
+    """Generates a concise, scannable Markdown sizing brief."""
     sku = azure_rec.get("recommended_sku", {})
     reasoning = azure_rec.get("reasoning", {})
     compute = reasoning.get("compute_sizing", {})
     app_num = app_info.get("Application Number", "Unknown")
     app_name = app_info.get("Name", "Unknown")
-    warning = ""
+    env = app_info.get("Environment", "N/A")
+    crit = app_info.get("Business criticality", "N/A")
+    owner = app_info.get("IT Application owner", "N/A")
+
+    extra_iops = azure_rec.get("extra_iops_to_buy", 0) or 0
+    iops_note = f"+{extra_iops:,} extra paid IOPS" if extra_iops else "included / VM-capped"
+    ha_mode = (reasoning.get("high_availability") or {}).get("mode") or (
+        "Zone-redundant HA" if azure_rec.get("ha_enabled") else "Standalone (no HA)"
+    )
+
+    rows = [
+        ("Target Resource", target_label),
+        ("Target SKU", f"`{sku.get('sku', '')}` ({sku.get('tier', '')}, {sku.get('family', '')})"),
+        ("Compute", f"{sku.get('vcpus', 0)} vCPUs / {sku.get('memory_gib', 0)} GiB RAM ({compute.get('headroom_label', 'source RAM')})"),
+    ]
+    if sku.get("processor") or sku.get("cpu_arch"):
+        proc_parts = [p for p in (sku.get("processor"), sku.get("cpu_arch"), sku.get("series_gen")) if p]
+        rows.append(("Processor & Series", " · ".join(proc_parts)))
+    rows += [
+        ("Storage", f"{azure_rec.get('target_storage_gib', 0):,} GiB (+30% headroom)"),
+        ("IOPS", f"{azure_rec.get('effective_iops', 0):,} ({iops_note})"),
+        ("High Availability", ha_mode),
+        ("Source Footprint", f"{azure_rec.get('source_vcpus', 0):.0f} vCPU / {azure_rec.get('source_ram_gb', 0):.1f} GB RAM / {azure_rec.get('source_disk_gb', 0):.1f} GB Disk"),
+    ]
+    if catalog_source:
+        rows.append(("Catalog Source", catalog_source))
+    if cost_info and cost_info.get("monthly") is not None:
+        rows.append(("Est. Monthly Cost", f"~${cost_info['monthly']:,.0f} CAD/mo ({cost_info.get('region', '')}, {cost_info.get('model', '')})"))
+    if azure_rec.get("connections"):
+        conn = azure_rec["connections"]
+        rows.append(("Connections", f"{conn['clients']:,} / {conn['usable']:,} usable ({conn['message']})"))
+
+    table = "\n".join(f"| **{k}** | {v} |" for k, v in rows)
+    warnings = []
     if azure_rec.get("capacity_warning"):
-        warning += f"\n> **Capacity warning.** {azure_rec['capacity_warning']}\n"
+        warnings.append(f"> **Capacity warning:** {azure_rec['capacity_warning']}")
     if sku.get("tier") == "Burstable":
-        warning += "\n> **Dev/test only.** Burstable is not supported for production. Stop the server off-hours.\n"
+        warnings.append("> **Dev/test only:** Burstable is not supported for production; stop off-hours.")
+    warn_block = ("\n" + "\n".join(warnings) + "\n") if warnings else ""
 
-    md = f"""# Azure Sizing Recommendation: {app_num} - {app_name}
+    notes = [
+        f"- **Tier:** {sku.get('tier', '')} selected for {env} ({crit}).",
+        f"- **Compute:** Sized to {sku.get('vcpus', 0)} vCPUs / {sku.get('memory_gib', 0)} GiB RAM ({compute.get('headroom_label', 'source RAM')}).",
+        f"- **Storage:** {azure_rec.get('target_storage_gib', 0):,} GiB includes +30% headroom.",
+        f"- **HA:** {ha_mode}.",
+    ]
 
-## 1. Executive Summary & Target Cloud Architecture
-* **Target Cloud Service:** Azure Database for PostgreSQL - Flexible Server
-* **Recommended Target SKU:** `{sku.get('sku', '')}` ({sku.get('vcpus', 0)} vCPUs, {sku.get('memory_gib', 0)} GiB RAM)
-* **Compute Tier:** **{sku.get('tier', '')}** ({sku.get('family', '')})
-* **Target Provisioned Storage:** **{azure_rec.get('target_storage_gib', 0):,} GiB** (incorporates +30% MVCC/WAL headroom)
-* **High Availability Mode:** **{reasoning.get('high_availability', {}).get('mode', '')}**
-* **IOPS (Premium SSD v2 free tier, capped by VM):** {azure_rec.get('effective_iops', 0):,} IOPS
-{warning}
----
-
-## 2. Workload & Sizing Context
-* **Application Number:** {app_num}
-* **Application Name:** {app_name}
-* **Environment:** {app_info.get('Environment', 'N/A')}
-* **Business Criticality:** {app_info.get('Business criticality', 'N/A')}
-* **Application Owner:** {app_info.get('IT Application owner', 'N/A')}
-* **Filtered Source Footprint:** {azure_rec.get('source_vcpus', 0):.0f} Cores | {azure_rec.get('source_ram_gb', 0):.1f} GB RAM | {azure_rec.get('source_disk_gb', 0):.1f} GB Disk
-
----
-
-## 3. Architectural Reasoning & Justifications
-### 1. Compute Tier Selection Rationale
-{reasoning.get('tier_selection', {}).get('justification', '')}
-
-### 2. Compute & Memory Sizing Rationale ({compute.get('headroom_label', '')})
-{compute.get('justification', '')}
-
-### 3. Storage Sizing & MVCC Bloat Headroom (+30%)
-{reasoning.get('storage_sizing', {}).get('justification', '')}
-
-### 4. High Availability & Resilience Architecture
-{reasoning.get('high_availability', {}).get('justification', '')}
-"""
-    return md
+    return (
+        f"# {app_num} — {app_name}\n\n"
+        f"{target_label} · {env} · {crit} · Owner: {owner}\n"
+        f"{warn_block}\n"
+        f"| Item | Recommendation |\n"
+        f"| --- | --- |\n"
+        f"{table}\n\n"
+        f"## Sizing Notes\n"
+        + "\n".join(notes)
+        + "\n"
+    )

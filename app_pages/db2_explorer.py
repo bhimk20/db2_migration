@@ -32,26 +32,27 @@ def show_source(kind: str, pairs: list, labels: list, label: str, key: str, note
     """Pick one object and show its SQL. pairs = [(schema, name used for lookup)], labels = display names."""
     if not pairs:
         return
-    st.markdown(f"**{label}**")
-    pick = st.selectbox(label, range(len(pairs)), format_func=lambda i: labels[i], index=None,
-                        placeholder="Pick one to show its SQL...", key=key, label_visibility="collapsed")
-    if pick is None:
-        return
-    schema, name = pairs[pick]
-    conn = (src.database, src.container, src.host, src.port)
-    try:
-        text = _source_text(src, kind, (*conn, schema, name))
-    except (Db2Error, ValueError) as exc:
-        st.error(f"Could not read it: {exc}")
-        return
-    if text.strip():
-        if note:
-            st.caption(note)
-        st.code(text, language="sql", line_numbers=True)
-        st.download_button("Download .sql", data=text, icon=":material/download:", key=f"{key}_dl",
-                           file_name=f"{schema}.{labels[pick].split('.')[-1]}.sql", mime="text/plain")
-    else:
-        st.caption("No SQL source in the catalog (external routine or encrypted text).")
+    with st.container(border=True):
+        st.markdown(f"**{label}**")
+        pick = st.selectbox(label, range(len(pairs)), format_func=lambda i: labels[i], index=None,
+                            placeholder="Pick one to show its SQL...", key=key, label_visibility="collapsed")
+        if pick is None:
+            return
+        schema, name = pairs[pick]
+        conn = (src.database, src.container, src.host, src.port)
+        try:
+            text = _source_text(src, kind, (*conn, schema, name))
+        except (Db2Error, ValueError) as exc:
+            st.error(f"Could not read it: {exc}")
+            return
+        if text.strip():
+            if note:
+                st.caption(note)
+            st.code(text, language="sql", line_numbers=True)
+            st.download_button("Download .sql", data=text, icon=":material/download:", key=f"{key}_dl",
+                               file_name=f"{schema}.{labels[pick].split('.')[-1]}.sql", mime="text/plain")
+        else:
+            st.caption("No SQL source in the catalog (external routine or encrypted text).")
 
 
 src = connection_form("DB2 explorer", "Read-only look at the objects in one database, or one schema of it: tables, views, "
@@ -90,47 +91,51 @@ with st.expander("How to read this page"):
 
 tdf, vdf, rdf = objs["tables"], objs["views"], objs["routines"]
 scope_name = objs["schema"] or "all schemas"
-st.subheader(f"{objs['database']} / {scope_name}")
+with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute"):
+    st.subheader(f"{objs['database']} / {scope_name}")
+    st.download_button(
+        "Download object inventory (.xlsx)",
+        data=lambda: convert_df_to_excel_bytes({"Tables": tdf, "Views": vdf, "Routines": rdf}),
+        icon=":material/download:",
+        file_name=f"db2_{objs['database']}_{objs['schema'] or 'all'}_objects.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
 
-with st.container(border=True):
-    m = st.columns(5)
-    m[0].metric("Tables", len(tdf))
-    m[1].metric("Views", len(vdf))
-    m[2].metric("Stored procedures", int((rdf["type"] == "Procedure").sum()))
-    m[3].metric("Functions", int((rdf["type"] == "Function").sum()))
-    m[4].metric("Triggers", objs["counts"]["triggers"])
+with st.grid(5):
+    st.metric("Tables", len(tdf), border=True, height="stretch")
+    st.metric("Views", len(vdf), border=True, height="stretch")
+    st.metric("Stored procedures", int((rdf["type"] == "Procedure").sum()), border=True, height="stretch")
+    st.metric("Functions", int((rdf["type"] == "Function").sum()), border=True, height="stretch")
+    st.metric("Triggers", objs["counts"]["triggers"], border=True, height="stretch")
 
 t_tab, t_view, t_rt = st.tabs(["Tables", "Views", "Stored procedures & functions"])
 with t_tab:
     multi_schema = tdf["schema"].nunique() > 1 if "schema" in tdf.columns else False
     schemas = sorted(tdf["schema"].unique()) if multi_schema else []
 
-    c_chart, c_filter = st.columns(2)
-    with c_filter:
-        with st.container(border=True):
-            st.markdown("**Filter tables**")
-            q = st.text_input("Table name", key="db2_filter_tables", placeholder="name contains...")
-            schema_sel = "All"
-            if multi_schema:
-                schema_sel = (st.pills("Schema", ["All"] + schemas, default="All", key="db2_table_schema")
-                              or "All")
-            st.caption("Rows = -1 means Db2 has no statistics (RUNSTATS never ran).")
+    with st.container(border=True):
+        st.markdown("**Filter tables**")
+        q = st.text_input("Table name", key="db2_filter_tables", placeholder="name contains...")
+        schema_sel = "All"
+        if multi_schema:
+            schema_sel = (st.pills("Schema", ["All"] + schemas, default="All", key="db2_table_schema")
+                          or "All")
+        st.caption("Rows = -1 means Db2 has no statistics (RUNSTATS never ran).")
 
     tdf_view = tdf if schema_sel == "All" else tdf[tdf["schema"] == schema_sel]
-    with c_chart:
-        with st.container(border=True):
-            st.markdown("**Largest tables by rows**")
-            with_stats = tdf_view[tdf_view["rows"] >= 0]
-            if len(with_stats):
-                top = with_stats.nlargest(15, "rows").copy()
-                top["label"] = (top["schema"] + "." + top["table"]) if multi_schema else top["table"]
-                st.bar_chart(top, x="label", y="rows", horizontal=True, sort=False,
-                             x_label="Table", y_label="Rows", alt="Bar chart of the 15 largest tables by row count")
-            else:
-                st.caption("No table statistics yet.")
-            n_stale = int((tdf_view["rows"] < 0).sum())
-            if n_stale:
-                st.caption(f"{n_stale} table(s) have no statistics and are left out of the chart.")
+    with st.container(border=True):
+        st.markdown("**Largest tables by rows**")
+        with_stats = tdf_view[tdf_view["rows"] >= 0]
+        if len(with_stats):
+            top = with_stats.nlargest(15, "rows").copy()
+            top["label"] = (top["schema"] + "." + top["table"]) if multi_schema else top["table"]
+            st.bar_chart(top, x="label", y="rows", horizontal=True, sort=False,
+                         x_label="Table", y_label="Rows", alt="Bar chart of the 15 largest tables by row count")
+        else:
+            st.caption("No table statistics yet.")
+        n_stale = int((tdf_view["rows"] < 0).sum())
+        if n_stale:
+            st.caption(f"{n_stale} table(s) have no statistics and are left out of the chart.")
 
     shown = tdf_view[tdf_view["table"].str.contains(q, case=False, regex=False)] if q else tdf_view
     st.dataframe(shown, hide_index=True,
@@ -221,9 +226,3 @@ with t_rt:
                     [f"{a}.{b}" for a, b in zip(rshow["schema"], rshow["routine"])], "Routine SQL", "db2_rt_pick")
     else:
         st.caption("No stored procedures or functions in this schema.")
-
-st.download_button(":green[Download object inventory (.xlsx)]",
-                   data=lambda: convert_df_to_excel_bytes({"Tables": tdf, "Views": vdf, "Routines": rdf}),
-                   icon=":material/download:",
-                   file_name=f"db2_{objs['database']}_{objs['schema'] or 'all'}_objects.xlsx",
-                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
