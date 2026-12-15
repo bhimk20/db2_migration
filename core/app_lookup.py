@@ -225,6 +225,12 @@ def lookup_application(app_number, datasets):
                 in_use_disk_gb = alloc_disk_gb  # In-use usually not reported in CMDB
                 if not s["OS"] and pd.notna(cmdb_match.get("os")):
                     s["OS"] = str(cmdb_match.get("os"))
+                cpu_parts = [
+                    normalize_str(cmdb_match.get(col, ""))
+                    for col in ("cpu_manufacturer", "cpu_name", "cpu_type", "manufacturer", "model_id")
+                    if col in cmdb_match and normalize_str(cmdb_match.get(col, ""))
+                ]
+                s["CPU Model"] = " ".join(dict.fromkeys(cpu_parts))
 
         enriched_servers.append({
             "Server FQDN": s["Server FQDN"],
@@ -232,6 +238,7 @@ def lookup_application(app_number, datasets):
             "Environment": s["Environment"],
             "Virtual": s["Virtual"],
             "OS": s["OS"],
+            "CPU Model": s.get("CPU Model", ""),
             "vCPUs": cpus,
             "RAM (GB)": ram_gb,
             "Allocated Disk (GB)": alloc_disk_gb,
@@ -251,6 +258,7 @@ def lookup_application(app_number, datasets):
             "Total In-Use Disk (GB)": round(servers_df["In-Use Disk (GB)"].sum(), 1),
             "Virtual Servers": int((servers_df["Virtual"].str.lower() == "true").sum()),
             "Physical Servers": int((servers_df["Virtual"].str.lower() != "true").sum()),
+            "Source CPU Profile": summarize_source_cpu_profile(servers_df),
         }
     else:
         rollup = {
@@ -261,9 +269,35 @@ def lookup_application(app_number, datasets):
             "Total In-Use Disk (GB)": 0.0,
             "Virtual Servers": 0,
             "Physical Servers": 0,
+            "Source CPU Profile": summarize_source_cpu_profile(servers_df),
         }
 
     return app_info, servers_df, rollup
+
+
+def summarize_source_cpu_profile(servers_df: pd.DataFrame) -> dict:
+    """Extracts source CPU platform signals (IBM Power/AIX, SPARC, x86_64, physical count, models)."""
+    if servers_df is None or servers_df.empty:
+        return {"detected_platform": "Unknown", "models": [], "physical_count": 0}
+    os_vals = servers_df["OS"].fillna("").astype(str).tolist() if "OS" in servers_df.columns else []
+    model_vals = servers_df["CPU Model"].fillna("").astype(str).tolist() if "CPU Model" in servers_df.columns else []
+    virt_vals = servers_df["Virtual"].fillna("").astype(str).str.lower().tolist() if "Virtual" in servers_df.columns else []
+    combined = " ".join(os_vals + model_vals).lower()
+    if any(k in combined for k in ("aix", "power7", "power8", "power9", "power10", "ppc64", "ibm power", "pseries")):
+        platform = "IBM Power / AIX"
+    elif any(k in combined for k in ("sparc", "solaris")):
+        platform = "SPARC"
+    elif any(k in combined for k in ("x86", "x64", "xeon", "epyc", "intel", "amd", "linux", "rhel", "red hat", "ubuntu", "suse", "windows", "vmware")):
+        platform = "x86_64"
+    else:
+        platform = "Unknown"
+    models = sorted({m.strip() for m in model_vals if m.strip()})
+    physical_count = sum(1 for v in virt_vals if v and v != "true")
+    return {
+        "detected_platform": platform,
+        "models": models,
+        "physical_count": physical_count,
+    }
 
 
 def generate_app_excel_bytes(
@@ -276,6 +310,8 @@ def generate_app_excel_bytes(
     option_costs=None,
     region="",
     price_model="",
+    target_label="Azure Database for PostgreSQL Flexible Server",
+    catalog_source="",
     **kwargs,
 ):
     """Generates a concise, table-first Excel sizing report matching DB2 assessment."""
@@ -311,13 +347,19 @@ def generate_app_excel_bytes(
                 delta_val = None
             row = {
                 "Application": app_label,
+                "Target Resource": target_label,
+                "Catalog Source": catalog_source or "Default",
                 "Location": loc,
                 "Pricing": model,
                 "Option": name.title(),
                 "Tier": s.get("tier", ""),
-                "HA": "Zone-redundant HA" if o.get("ha_enabled") else "Standalone",
+                "HA": (o.get("reasoning", {}).get("high_availability") or {}).get("mode")
+                or ("Zone-redundant HA" if o.get("ha_enabled") else "Standalone"),
                 "Target peak CPU": f"{item['target_cpu_utilization']:.0%}",
                 "SKU": s.get("sku", ""),
+                "CPU Architecture": s.get("cpu_arch", ""),
+                "Series": s.get("series_gen", ""),
+                "Processor": s.get("processor", ""),
                 "vCores": s.get("vcpus", 0),
                 "RAM (GiB)": s.get("memory_gib", 0),
                 "Storage (GiB)": o.get("target_storage_gib", 0),

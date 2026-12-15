@@ -21,7 +21,11 @@ from typing import Any, Dict, List
 from core.path_manager import APP_DIR
 
 API_URL = "https://prices.azure.com/api/retail/prices"
+ORACLE_PRICELIST_URL = "https://apexapps.oracle.com/pls/apex/cetools/api/v1/products/"
 SERVICE = "Azure Database for PostgreSQL"
+SERVICE_SQL_MI = "SQL Managed Instance"
+SERVICE_VM = "Virtual Machines"
+SERVICE_STORAGE = "Storage"
 BANDWIDTH = "Bandwidth"
 CURRENCY = "CAD"
 CACHE_DIR = APP_DIR / "pricing"
@@ -37,7 +41,7 @@ REGIONS = ["canadacentral", "canadaeast", "eastus", "eastus2", "centralus", "wes
            "australiaeast", "japaneast", "southeastasia", "centralindia", "brazilsouth"]
 
 _COMPUTE_ARM = re.compile(r"Flexible_Server_(?:General_Purpose|Memory_Optimized)_(\w+?)Series_Compute_vCore$")
-_SKU_FAMILY = re.compile(r"^Standard_([DE])\d+ds_v(\d+)$")
+_SKU_FAMILY = re.compile(r"^Standard_([DE])\d+(a?)ds_v(\d+)$")
 
 
 class PricingError(RuntimeError):
@@ -45,10 +49,10 @@ class PricingError(RuntimeError):
 
 
 def family_key(sku: str) -> str:
-    """Price-table key of a SKU: 'Ddsv5' / 'Edsv5' for the vCore-priced series, 'b2ms' for a Burstable SKU."""
+    """Price-table key of a SKU: 'Ddsv5' / 'Dadsv5' / 'Edsv5' for vCore-priced series, 'b2ms' for Burstable."""
     m = _SKU_FAMILY.match(sku)
     if m:
-        return f"{m.group(1)}dsv{m.group(2)}"
+        return f"{m.group(1)}{m.group(2)}dsv{m.group(3)}"
     return sku.replace("Standard_", "").lower()
 
 
@@ -166,3 +170,267 @@ MODELS_REV = {v: k for k, v in MODELS.items()}
 def load_prices(region: str) -> Dict[str, Any]:
     """Parsed prices of one region (fetch_prices + parse_prices)."""
     return parse_prices(fetch_prices(region))
+
+
+# ---------------- MULTI-TARGET PRICING (SQL MI, ORACLE DATABASE@AZURE, ORACLE ON AZURE VMs) ----------------
+
+def _fetch_filtered_retail(cache_name: str, flt: str, currency: str = CURRENCY, max_pages: int = 20) -> List[Dict[str, Any]]:
+    path = CACHE_DIR / f"{cache_name}_{currency}.json"
+    if path.exists() and time.time() - path.stat().st_mtime < CACHE_TTL_S:
+        return json.loads(path.read_text(encoding="utf-8"))
+    url = f"{API_URL}?" + urllib.parse.urlencode({"currencyCode": f"'{currency}'", "$filter": flt},
+                                                 quote_via=urllib.parse.quote)
+    items: List[Dict[str, Any]] = []
+    try:
+        for _ in range(max_pages):
+            page = _get(url)
+            items += page.get("Items", [])
+            url = page.get("NextPageLink") or ""
+            if not url:
+                break
+    except (OSError, ValueError) as exc:
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+        raise PricingError(f"Could not reach the Azure price list: {exc}") from exc
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(items), encoding="utf-8")
+    return items
+
+
+def parse_sql_mi_prices(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Parses SQL Managed Instance meters into compute, license, and storage tables."""
+    out: Dict[str, Any] = {"compute": {}, "license": {}, "storage_gib": {}}
+    for it in items:
+        price = float(it.get("retailPrice") or 0)
+        if price <= 0:
+            continue
+        product = it.get("productName", "")
+        meter = it.get("meterName", "")
+        kind = it.get("type", "")
+        low_p, low_m = product.lower(), meter.lower()
+        if "managed instance" not in low_p:
+            continue
+        tier = "Business Critical" if "business critical" in low_p else ("General Purpose" if "general purpose" in low_p else "")
+        if not tier:
+            continue
+
+        if kind == "Consumption" and "sql license" in low_p and "vcore" in low_m:
+            out["license"][tier] = price
+        elif kind == "Consumption" and "storage" in low_p and "data stored" in low_m and "backup" not in low_m:
+            out["storage_gib"][tier] = price
+        elif "compute" in low_p and "vcore" in low_m and "zone redundancy" not in low_m:
+            if "memory-optimized" in low_p or "memory optimized" in low_p:
+                fam = "PremiumSeriesMemoryOptimized"
+            elif "premium-series" in low_p or "premium series" in low_p:
+                fam = "PremiumSeries"
+            elif "gen5" in low_p or "standard-series" in low_p:
+                fam = "Gen5"
+            else:
+                continue
+            term = "payg" if kind == "Consumption" else _TERM_NAME.get(it.get("reservationTerm", ""))
+            if term:
+                out["compute"].setdefault((tier, fam), {})[term] = price
+    return out
+
+
+def fetch_oracle_vm_prices(region: str, currency: str = CURRENCY) -> List[Dict[str, Any]]:
+    """Fetches Linux D/E-series v5/v6 VM meters + Premium SSD v2 storage meters for one region."""
+    if not re.fullmatch(r"[a-z0-9]+", region):
+        raise PricingError(f"Invalid region: {region!r}")
+    vm_items: List[Dict[str, Any]] = []
+    for prod in (
+        "Virtual Machines Edsv5 Series",
+        "Virtual Machines Ebdsv5 Series",
+        "Virtual Machines Eadsv5 Series",
+        "Virtual Machines Ddsv5 Series",
+        "Virtual Machines Dadsv5 Series",
+    ):
+        flt = f"serviceName eq '{SERVICE_VM}' and armRegionName eq '{region}' and productName eq '{prod}'"
+        vm_items.extend(_fetch_filtered_retail(f"{region}_vm_{prod.split()[2].lower()}", flt, currency, max_pages=10))
+    sto_flt = f"serviceName eq '{SERVICE_STORAGE}' and armRegionName eq '{region}' and productName eq 'Premium SSD v2'"
+    sto_items = _fetch_filtered_retail(f"{region}_ssd_v2", sto_flt, currency, max_pages=4)
+    return vm_items + sto_items
+
+
+def parse_vm_prices(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Parses Linux VM hourly/reserved rates and Premium SSD v2 storage/IOPS rates."""
+    out: Dict[str, Any] = {"vms": {}, "storage_gib": None, "iops": None}
+    for it in items:
+        price = float(it.get("retailPrice") or 0)
+        if price <= 0:
+            continue
+        product = it.get("productName", "")
+        meter = it.get("meterName", "")
+        sku_name = it.get("armSkuName", "")
+        kind = it.get("type", "")
+        low_p, low_m = product.lower(), meter.lower()
+
+        if "premium ssd v2" in low_p and kind == "Consumption":
+            if "provisioned capacity" in low_m or "storage" in low_m:
+                out["storage_gib"] = price
+            elif "iops" in low_m:
+                out["iops"] = price
+            continue
+        if "windows" in low_p or "spot" in low_m or "low priority" in low_m or not sku_name:
+            continue
+        term = "payg" if kind == "Consumption" else _TERM_NAME.get(it.get("reservationTerm", ""))
+        if term:
+            out["vms"].setdefault(sku_name, {})[term] = price
+    return out
+
+
+def fetch_oracle_public_prices(currency: str = CURRENCY) -> Dict[str, Any]:
+    """Fetches Oracle's public Cloud Pricelist API (cached 24h; stale copy used offline)."""
+    path = CACHE_DIR / f"oracle_public_{currency}.json"
+    if path.exists() and time.time() - path.stat().st_mtime < CACHE_TTL_S:
+        return json.loads(path.read_text(encoding="utf-8"))
+    url = f"{ORACLE_PRICELIST_URL}?{urllib.parse.urlencode({'currencyCode': currency})}"
+    try:
+        data = _get(url)
+    except (OSError, ValueError) as exc:
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+        raise PricingError(f"Could not reach Oracle Pricelist API: {exc}") from exc
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return data
+
+
+def parse_oracle_public_prices(payload: Dict[str, Any], currency: str = CURRENCY) -> Dict[str, Any]:
+    """Extracts Autonomous Database Serverless ECPU (license-included & BYOL) and storage rates."""
+    out: Dict[str, Any] = {"ecpu_li": None, "ecpu_byol": None, "storage_gib": None}
+    for it in payload.get("items") or []:
+        name = (it.get("displayName") or "").lower()
+        metric = (it.get("metricName") or "").lower()
+        price = None
+        for cur in it.get("currencyCodeLocalizations") or []:
+            if cur.get("currencyCode") == currency:
+                for p in cur.get("prices") or []:
+                    if p.get("model") == "PAY_AS_YOU_GO" and float(p.get("value") or 0) > 0:
+                        price = float(p["value"])
+                        break
+        if not price:
+            continue
+        if "autonomous" in name and "ecpu" in metric:
+            if "byol" in name:
+                out["ecpu_byol"] = out["ecpu_byol"] or price
+            else:
+                out["ecpu_li"] = out["ecpu_li"] or price
+        elif "autonomous" in name and "storage" in name and ("terabyte" in metric or "tb" in metric):
+            out["storage_gib"] = out["storage_gib"] or (price / 1024.0)
+    return out
+
+
+def load_target_prices(target: str, region: str, currency: str = CURRENCY) -> Dict[str, Any]:
+    """Loads parsed pricing table for any supported target."""
+    if target == "postgresql":
+        return parse_prices(fetch_prices(region, currency=currency))
+    if target == "sql_mi":
+        return parse_sql_mi_prices(fetch_prices(region, currency=currency, service=SERVICE_SQL_MI))
+    if target == "oracle_vm":
+        return parse_vm_prices(fetch_oracle_vm_prices(region, currency=currency))
+    if target == "oracle_db_azure":
+        return parse_oracle_public_prices(fetch_oracle_public_prices(currency=currency), currency=currency)
+    raise PricingError(f"Unsupported pricing target: {target!r}")
+
+
+def estimate_target_cost(
+    target: str,
+    rec: Dict[str, Any],
+    prices: Dict[str, Any],
+    model: str = "payg",
+    egress_gb: float = 0.0,
+    ahb: bool = False,
+    oracle_byol: bool = False,
+) -> Dict[str, Any]:
+    """Unified monthly/annual cost estimator across all targets."""
+    if target == "postgresql":
+        return estimate_cost(rec, prices, model=model, egress_gb=egress_gb)
+
+    sku = rec["recommended_sku"]
+    vcores = sku["vcpus"]
+    ha_enabled = bool(rec.get("ha_enabled"))
+    notes: List[str] = []
+
+    if target == "sql_mi":
+        tier = sku["tier"]
+        fam = (sku.get("meta") or {}).get("hardware_family", "Gen5")
+        rates = (prices.get("compute") or {}).get((tier, fam))
+        if not rates or "payg" not in rates:
+            raise PricingError(f"No SQL MI compute price for {tier} ({fam}) in this region")
+        used = model if model in rates else "payg"
+        if used != model:
+            notes.append(f"No {MODELS_REV[model]} price for {sku['sku']} here: priced pay-as-you-go.")
+        compute = vcores * (rates["payg"] * HOURS_PER_MONTH if used == "payg" else rates[used] / _TERM_MONTHS[used])
+        payg_compute = vcores * rates["payg"] * HOURS_PER_MONTH
+        lic_rate = 0.0 if ahb else float((prices.get("license") or {}).get(tier) or 0.0)
+        lic_monthly = vcores * lic_rate * HOURS_PER_MONTH
+        if ahb:
+            notes.append("Azure Hybrid Benefit applied: SQL Server license cost excluded.")
+        elif lic_monthly > 0:
+            notes.append("Includes SQL Server license (enable Azure Hybrid Benefit if you bring existing licenses).")
+        sto_rate = float((prices.get("storage_gib") or {}).get(tier) or 0.15)
+        storage = rec["target_storage_gib"] * sto_rate
+        # SQL MI zone redundancy adds ~12.5% compute uplift on GP, included on BC
+        zr_mult = 1.125 if (ha_enabled and tier == "General Purpose") else 1.0
+        if ha_enabled and tier == "General Purpose":
+            notes.append("Zone-redundant HA on SQL MI General Purpose adds ~12.5% compute uplift.")
+        monthly = (compute * zr_mult) + lic_monthly + storage
+        payg_monthly = (payg_compute * zr_mult) + lic_monthly + storage
+        return {
+            "model": used, "compute": compute * zr_mult + lic_monthly, "storage": storage, "iops": 0.0,
+            "egress": 0.0, "ha_multiplier": 1, "monthly": monthly, "annual": monthly * 12,
+            "payg_monthly": payg_monthly,
+            "savings_pct": (1 - monthly / payg_monthly) * 100 if payg_monthly else 0.0,
+            "notes": notes,
+        }
+
+    if target == "oracle_vm":
+        rates = (prices.get("vms") or {}).get(sku["sku"])
+        if not rates or "payg" not in rates:
+            raise PricingError(f"No Azure VM price for {sku['sku']} in this region")
+        used = model if model in rates else "payg"
+        if used != model:
+            notes.append(f"No {MODELS_REV[model]} price for {sku['sku']} here: priced pay-as-you-go.")
+        compute = rates["payg"] * HOURS_PER_MONTH if used == "payg" else rates[used] / _TERM_MONTHS[used]
+        payg_compute = rates["payg"] * HOURS_PER_MONTH
+        sto_rate = float(prices.get("storage_gib") or 0.11)
+        iops_rate = float(prices.get("iops") or 0.0068)
+        storage = rec["target_storage_gib"] * sto_rate
+        iops = (rec.get("extra_iops_to_buy") or 0) * iops_rate
+        ha = 2 if ha_enabled else 1
+        if ha == 2:
+            notes.append("Oracle Data Guard HA: compute, storage, and extra IOPS are billed for 2 VMs.")
+        notes.append("Azure infrastructure cost only; Oracle Database software licenses are billed separately (BYOL).")
+        monthly = (compute + storage + iops) * ha
+        payg_monthly = (payg_compute + storage + iops) * ha
+        return {
+            "model": used, "compute": compute * ha, "storage": storage * ha, "iops": iops * ha,
+            "egress": 0.0, "ha_multiplier": ha, "monthly": monthly, "annual": monthly * 12,
+            "payg_monthly": payg_monthly,
+            "savings_pct": (1 - monthly / payg_monthly) * 100 if payg_monthly else 0.0,
+            "notes": notes,
+        }
+
+    if target == "oracle_db_azure":
+        ecpu_rate = prices.get("ecpu_byol") if oracle_byol else prices.get("ecpu_li")
+        if not ecpu_rate:
+            raise PricingError("No Oracle Database@Azure ECPU rate found in Oracle Pricelist API.")
+        sto_rate = float(prices.get("storage_gib") or (118.40 / 1024.0))
+        used = "payg"
+        if model != "payg":
+            notes.append("Oracle Database@Azure is priced at OCI pay-as-you-go list parity here (commitments vary by contract).")
+        compute = vcores * float(ecpu_rate) * HOURS_PER_MONTH
+        storage = rec["target_storage_gib"] * sto_rate
+        ha = 2 if ha_enabled else 1
+        if ha == 2:
+            notes.append("Autonomous Data Guard standby doubles compute and storage.")
+        notes.append("BYOL license rate applied." if oracle_byol else "Oracle License Included rate applied.")
+        monthly = (compute + storage) * ha
+        return {
+            "model": used, "compute": compute * ha, "storage": storage * ha, "iops": 0.0,
+            "egress": 0.0, "ha_multiplier": ha, "monthly": monthly, "annual": monthly * 12,
+            "payg_monthly": monthly, "savings_pct": 0.0, "notes": notes,
+        }
+
+    raise PricingError(f"Unsupported pricing target: {target!r}")

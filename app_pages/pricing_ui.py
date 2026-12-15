@@ -3,18 +3,50 @@ Shared pricing widgets for the Home and DB2 assessment pages (helper module, not
 Region and purchase model live in session state, so both pages show the same choice. Currency is CAD.
 """
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import streamlit as st
 
-from core.azure_pricing import CURRENCY, MODELS, REGIONS, PricingError, estimate_cost, load_prices
+from core.azure_catalog import TARGET_POSTGRESQL, load_catalog
+from core.azure_pricing import (
+    CURRENCY,
+    MODELS,
+    REGIONS,
+    PricingError,
+    estimate_target_cost,
+    load_target_prices,
+)
+from core.target_recommender import TARGETS
 
 REGION_KEY, MODEL_KEY = "price_region", "price_model"
 
 
 @st.cache_data(show_spinner="Reading Azure prices...", ttl=3600)
-def _prices(region: str) -> Dict[str, Any]:
-    return load_prices(region)
+def _prices(target: str, region: str) -> Dict[str, Any]:
+    return load_target_prices(target, region)
+
+
+@st.cache_data(show_spinner="Loading regional resource catalog...", ttl=3600)
+def _cached_public_catalog(target: str, region: str, cache_bust: int = 0) -> Tuple[List[Dict[str, Any]], str]:
+    return load_catalog(target, region, auth_state=None)
+
+
+def get_regional_catalog(target: str, region: str) -> Tuple[List[Dict[str, Any]], str]:
+    """Loads regional SKUs using in-app Azure auth (if signed in) or cached public pricing APIs."""
+    auth_state = st.session_state.get("azure_auth")
+    cache_bust = int(st.session_state.get("catalog_cache_bust", 0))
+    if auth_state and auth_state.get("subscription_id"):
+        return load_catalog(target, region, auth_state=auth_state)
+    return _cached_public_catalog(target, region, cache_bust)
+
+
+def catalog_source_badge(source: str) -> Tuple[str, str, str]:
+    """Returns (label, color, icon) for a catalog source."""
+    if source == "arm":
+        return "Live ARM catalog", "green", ":material/verified:"
+    if source == "retail_api":
+        return "Public API catalog", "blue", ":material/public:"
+    return "Offline fallback catalog", "orange", ":material/cloud_off:"
 
 
 def pricing_controls(key: str) -> Tuple[str, str]:
@@ -32,10 +64,26 @@ def pricing_controls(key: str) -> Tuple[str, str]:
     return region, MODELS[model]
 
 
-def cost_for(rec: Dict[str, Any], region: str, model: str, warn: bool = True) -> Optional[Dict[str, Any]]:
+def cost_for(
+    rec: Dict[str, Any],
+    region: str,
+    model: str,
+    warn: bool = True,
+    target: str = TARGET_POSTGRESQL,
+    ahb: bool = False,
+    oracle_byol: bool = False,
+) -> Optional[Dict[str, Any]]:
     """Cost estimate of one recommendation, or None (with a warning) when prices cannot be read."""
     try:
-        return estimate_cost(rec, _prices(region), model, 0.0)
+        return estimate_target_cost(
+            target,
+            rec,
+            _prices(target, region),
+            model=model,
+            egress_gb=0.0,
+            ahb=ahb,
+            oracle_byol=oracle_byol,
+        )
     except PricingError as exc:
         if warn:
             st.warning(f"No cost estimate: {exc}", icon=":material/payments:")
@@ -187,13 +235,25 @@ def render_recommendation_cards(
     region: str,
     price_model: str,
     key_prefix: str = "rec_card",
+    target: str = TARGET_POSTGRESQL,
+    ahb: bool = False,
+    oracle_byol: bool = False,
 ) -> Tuple[Dict[str, Optional[Dict[str, Any]]], Optional[Dict[str, Any]]]:
     """Render the 3 colored recommendation cards (Conservative, Balanced, Lean) and return (costs, balanced_cost)."""
     costs = {
-        name: cost_for(item["rec"], region, price_model, warn=name == "balanced")
+        name: cost_for(
+            item["rec"],
+            region,
+            price_model,
+            warn=name == "balanced",
+            target=target,
+            ahb=ahb,
+            oracle_byol=oracle_byol,
+        )
         for name, item in options.items()
     }
     balanced_cost = costs.get("balanced")
+    vcpu_unit = TARGETS.get(target, {}).get("vcpu_unit", "vCores")
 
     st.html(CARD_ACCENT_CSS)
     cards = st.columns(len(options))
@@ -237,7 +297,7 @@ def render_recommendation_cards(
             st.markdown(f":material/dns: **`{s['sku']}`**")
             spec_l, spec_r = st.columns(2)
             with spec_l, st.container(gap=None):
-                st.caption("vCores")
+                st.caption(vcpu_unit)
                 st.markdown(f"**{s['vcpus']}**")
                 st.space("small")
                 st.caption("Storage")
