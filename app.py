@@ -8,17 +8,8 @@ from pathlib import Path
 
 import streamlit as st
 
-from core.azure_auth import (
-    DEFAULT_CLIENT_ID,
-    DEFAULT_TENANT,
-    AzureAuthError,
-    cancel_pending_login,
-    poll_browser_login,
-    poll_device_code_login,
-    start_browser_login,
-    start_device_code_login,
-)
-from core.azure_catalog import clear_catalog_cache
+from app_pages.azure_auth_ui import render_azure_sidebar_panel
+from core.azure_auth import get_cached_auth_state
 from core.dataset_loader import load_dataset_from_source
 from core.path_manager import load_persistent_paths
 
@@ -35,7 +26,7 @@ if "datasets" not in st.session_state:
 if "active_app_num" not in st.session_state:
     st.session_state.active_app_num = ""
 if "azure_auth" not in st.session_state:
-    st.session_state.azure_auth = None
+    st.session_state.azure_auth = get_cached_auth_state()
 if "azure_pending_login" not in st.session_state:
     st.session_state.azure_pending_login = None
 if "azure_auth_error" not in st.session_state:
@@ -86,122 +77,7 @@ with st.sidebar:
                 st.badge("Not loaded", color="gray")
                 st.caption(f"Waiting for upload (includes `{keyword}`)")
 
-    @st.fragment(run_every=2)
-    def _poll_azure_signin():
-        pending = st.session_state.get("azure_pending_login")
-        if not pending:
-            return
-        try:
-            auth_res = (
-                poll_browser_login(pending)
-                if pending.get("mode") == "browser"
-                else poll_device_code_login(pending)
-            )
-        except AzureAuthError as exc:
-            st.session_state.azure_pending_login = None
-            st.session_state.azure_auth_error = str(exc)
-            st.rerun(scope="app")
-            return
-        if auth_res:
-            st.session_state.azure_auth = auth_res
-            st.session_state.azure_pending_login = None
-            st.session_state.azure_auth_error = None
-            st.session_state.catalog_cache_bust += 1
-            st.rerun(scope="app")
-            return
-        if pending.get("mode") == "browser":
-            st.info("Finish sign-in in your browser tab.", icon=":material/open_in_browser:")
-            st.link_button("Open sign-in page", pending["auth_url"], width="stretch", icon=":material/login:")
-        else:
-            st.info(f"Enter code `{pending['user_code']}` at Microsoft login.", icon=":material/key:")
-            st.link_button(
-                "Open device login",
-                pending["verification_uri"],
-                width="stretch",
-                icon=":material/open_in_new:",
-            )
-        if st.button("Cancel sign-in", key="az_cancel_login", width="stretch"):
-            cancel_pending_login(pending)
-            st.session_state.azure_pending_login = None
-            st.rerun(scope="app")
-
-    auth = st.session_state.get("azure_auth")
-    pending_login = st.session_state.get("azure_pending_login")
-    az_label = "Azure connection (signed in)" if auth else "Azure connection (public API)"
-    with st.expander(az_label, expanded=bool(pending_login), icon=":material/cloud:"):
-        if st.session_state.get("azure_auth_error"):
-            st.error(st.session_state.azure_auth_error, icon=":material/error:")
-            st.session_state.azure_auth_error = None
-
-        if auth:
-            st.badge("Live ARM API", icon=":material/verified:", color="green")
-            st.caption(f"Signed in as `{auth.get('user', 'Azure user')}`")
-            subs = auth.get("subscriptions") or []
-            if subs:
-                sub_ids = [s["id"] for s in subs]
-                sub_names = {s["id"]: f"{s['name']} ({s['state']})" for s in subs}
-                cur_idx = sub_ids.index(auth["subscription_id"]) if auth.get("subscription_id") in sub_ids else 0
-                chosen_sub = st.selectbox(
-                    "Subscription",
-                    options=sub_ids,
-                    index=cur_idx,
-                    format_func=lambda sid: sub_names.get(sid, sid),
-                    key="az_sub_pick",
-                )
-                if chosen_sub != auth.get("subscription_id"):
-                    auth["subscription_id"] = chosen_sub
-                    st.session_state.catalog_cache_bust += 1
-                    st.rerun()
-            else:
-                st.warning("No Azure subscriptions found for this account.", icon=":material/warning:")
-
-            c_ref, c_out = st.columns(2)
-            if c_ref.button("Refresh", icon=":material/refresh:", key="az_refresh_cat", width="stretch"):
-                clear_catalog_cache()
-                st.session_state.catalog_cache_bust += 1
-                st.rerun()
-            if c_out.button("Sign out", icon=":material/logout:", key="az_sign_out", width="stretch"):
-                st.session_state.azure_auth = None
-                st.session_state.catalog_cache_bust += 1
-                st.rerun()
-        elif pending_login:
-            _poll_azure_signin()
-        else:
-            st.badge("Public API mode", icon=":material/public:", color="blue")
-            st.caption("Sign in with Microsoft directly from this app to query live Azure ARM SKU & IOPS capabilities (no local Azure CLI needed).")
-            tenant_val = st.text_input(
-                "Tenant ID (optional)",
-                value=st.session_state.get("az_tenant_input", ""),
-                placeholder=DEFAULT_TENANT,
-                key="az_tenant_input",
-                help="Leave blank for multi-tenant ('organizations'), or enter your Entra ID tenant ID/domain.",
-            ).strip() or DEFAULT_TENANT
-            client_val = st.text_input(
-                "Client ID (optional)",
-                value=st.session_state.get("az_client_input", ""),
-                placeholder="Default Microsoft public client",
-                key="az_client_input",
-                help="Leave blank to use Microsoft's built-in public client ID, or enter a custom App Registration client ID.",
-            ).strip() or DEFAULT_CLIENT_ID
-
-            if st.button("Sign in with Microsoft", type="primary", icon=":material/login:", key="az_browser_login", width="stretch"):
-                try:
-                    st.session_state.azure_pending_login = start_browser_login(tenant=tenant_val, client_id=client_val)
-                    st.rerun()
-                except AzureAuthError as exc:
-                    st.session_state.azure_auth_error = str(exc)
-                    st.rerun()
-            if st.button("Sign in with device code", icon=":material/key:", key="az_device_login", width="stretch"):
-                try:
-                    st.session_state.azure_pending_login = start_device_code_login(tenant=tenant_val, client_id=client_val)
-                    st.rerun()
-                except AzureAuthError as exc:
-                    st.session_state.azure_auth_error = str(exc)
-                    st.rerun()
-            if st.button("Refresh public cache", icon=":material/refresh:", key="az_refresh_pub", width="stretch"):
-                clear_catalog_cache()
-                st.session_state.catalog_cache_bust += 1
-                st.rerun()
+    render_azure_sidebar_panel()
 
 # ---------------- NAVIGATION ----------------
 pg = st.navigation({

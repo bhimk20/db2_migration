@@ -16,7 +16,7 @@ import re
 import time
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from core.path_manager import APP_DIR
 
@@ -40,8 +40,8 @@ REGIONS = ["canadacentral", "canadaeast", "eastus", "eastus2", "centralus", "wes
            "northeurope", "westeurope", "uksouth", "francecentral", "germanywestcentral",
            "australiaeast", "japaneast", "southeastasia", "centralindia", "brazilsouth"]
 
-_COMPUTE_ARM = re.compile(r"Flexible_Server_(?:General_Purpose|Memory_Optimized)_(\w+?)Series_Compute_vCore$")
-_SKU_FAMILY = re.compile(r"^Standard_([DE])\d+(a?)ds_v(\d+)$")
+_COMPUTE_ARM = re.compile(r"Flexible_Server_(?:General_Purpose|Memory_Optimized)_([A-Za-z0-9]+?)_?Series_Compute(?:_(?:1_)?vCore)?$")
+_SKU_FAMILY = re.compile(r"^Standard_([DE])\d+(a?)(d?)s_v(\d+)$")
 
 
 class PricingError(RuntimeError):
@@ -49,10 +49,10 @@ class PricingError(RuntimeError):
 
 
 def family_key(sku: str) -> str:
-    """Price-table key of a SKU: 'Ddsv5' / 'Dadsv5' / 'Edsv5' for vCore-priced series, 'b2ms' for Burstable."""
+    """Price-table key of a SKU: 'Ddsv5' / 'Dadsv5' / 'Dsv6' / 'Dasv6' / 'Edsv5' for vCore-priced series, 'b2ms' for Burstable."""
     m = _SKU_FAMILY.match(sku)
     if m:
-        return f"{m.group(1)}{m.group(2)}dsv{m.group(3)}"
+        return f"{m.group(1)}{m.group(2)}{m.group(3)}sv{m.group(4)}"
     return sku.replace("Standard_", "").lower()
 
 
@@ -101,7 +101,7 @@ def parse_prices(items: List[Dict[str, Any]]) -> Dict[str, Any]:
         if (kind == "Consumption" and product.startswith("Bandwidth - Routing Preference: Internet")
                 and meter == "Standard Data Transfer Out"):
             out["egress"].append((float(it.get("tierMinimumUnits") or 0), price))
-        elif m and it.get("skuName") == "vCore":
+        elif m and it.get("skuName") in ("vCore", "1 vCore"):
             term = "payg" if kind == "Consumption" else _TERM_NAME.get(it.get("reservationTerm", ""))
             if term and price > 0:
                 out["compute"].setdefault(m.group(1), {})[term] = price
@@ -197,17 +197,40 @@ def _fetch_filtered_retail(cache_name: str, flt: str, currency: str = CURRENCY, 
     return items
 
 
+def fetch_sql_mi_prices(region: str, currency: str = CURRENCY) -> List[Dict[str, Any]]:
+    """Fetches regional SQL MI meters plus the Global SQL MI License meters."""
+    regional = fetch_prices(region, currency=currency, service=SERVICE_SQL_MI)
+    lic_flt = f"serviceName eq '{SERVICE_SQL_MI}' and armRegionName eq 'Global' and contains(productName,'SQL License')"
+    try:
+        global_lic = _fetch_filtered_retail("global_sql_mi_license", lic_flt, currency=currency, max_pages=2)
+    except PricingError:
+        global_lic = []
+    return regional + global_lic
+
+
+_SQL_MI_VCORE_SKU_RE = re.compile(r"^(\d+)\s+vCore(?:\s+Zone\s+Redundancy)?$", re.IGNORECASE)
+
+
 def parse_sql_mi_prices(items: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Parses SQL Managed Instance meters into compute, license, and storage tables."""
-    out: Dict[str, Any] = {"compute": {}, "license": {}, "storage_gib": {}}
+    """Parses SQL Managed Instance meters into compute, ZR compute, license, storage, IOPS, and addl_memory tables."""
+    out: Dict[str, Any] = {
+        "compute": {},
+        "zr_compute": {},
+        "license": {},
+        "storage_gib": {},
+        "zr_storage_gib": {},
+        "iops": None,
+        "addl_memory": {},
+    }
     for it in items:
         price = float(it.get("retailPrice") or 0)
         if price <= 0:
             continue
         product = it.get("productName", "")
         meter = it.get("meterName", "")
+        sku_name = it.get("skuName", "")
         kind = it.get("type", "")
-        low_p, low_m = product.lower(), meter.lower()
+        low_p, low_m, low_s = product.lower(), meter.lower(), sku_name.lower()
         if "managed instance" not in low_p:
             continue
         tier = "Business Critical" if "business critical" in low_p else ("General Purpose" if "general purpose" in low_p else "")
@@ -215,10 +238,24 @@ def parse_sql_mi_prices(items: List[Dict[str, Any]]) -> Dict[str, Any]:
             continue
 
         if kind == "Consumption" and "sql license" in low_p and "vcore" in low_m:
-            out["license"][tier] = price
-        elif kind == "Consumption" and "storage" in low_p and "data stored" in low_m and "backup" not in low_m:
-            out["storage_gib"][tier] = price
-        elif "compute" in low_p and "vcore" in low_m and "zone redundancy" not in low_m:
+            # Prefer Global license meter (or any matching meter when mocked without armRegionName)
+            if (it.get("armRegionName") or "Global") == "Global" or tier not in out["license"]:
+                out["license"][tier] = price
+        elif kind == "Consumption" and (
+            "addl memory" in low_m or "additional memory" in low_m
+            or "addl memory" in low_s or "additional memory" in low_s
+        ):
+            if "zone redundancy" not in low_m and "zone redundancy" not in low_s:
+                out["addl_memory"][tier] = price
+        elif kind == "Consumption" and "storage" in low_p:
+            if "additional iops" in low_m:
+                out["iops"] = price
+            elif "data stored" in low_m and "backup" not in low_m:
+                if "zone redundancy" in low_m or "zone redundancy" in low_s:
+                    out["zr_storage_gib"][tier] = price
+                else:
+                    out["storage_gib"][tier] = price
+        elif "compute" in low_p and "vcore" in low_m:
             if "memory-optimized" in low_p or "memory optimized" in low_p:
                 fam = "PremiumSeriesMemoryOptimized"
             elif "premium-series" in low_p or "premium series" in low_p:
@@ -227,9 +264,30 @@ def parse_sql_mi_prices(items: List[Dict[str, Any]]) -> Dict[str, Any]:
                 fam = "Gen5"
             else:
                 continue
-            term = "payg" if kind == "Consumption" else _TERM_NAME.get(it.get("reservationTerm", ""))
-            if term:
-                out["compute"].setdefault((tier, fam), {})[term] = price
+
+            if "zone redundancy" in low_m or "zone redundancy" in low_s:
+                if kind == "Consumption":
+                    m_vc = _SQL_MI_VCORE_SKU_RE.match(sku_name)
+                    if m_vc:
+                        n_vc = int(m_vc.group(1))
+                        if n_vc > 0:
+                            out["zr_compute"][(tier, fam)] = price / n_vc
+                    elif low_s == "vcore zr zone redundancy" and (tier, fam) not in out["zr_compute"]:
+                        out["zr_compute"][(tier, fam)] = price
+                continue
+
+            # Only accept per-vCore meters (avoid 40 vCore / 80 vCore bundle meters overwriting 1-vCore rate)
+            if kind == "Consumption":
+                if low_s not in ("vcore", "1 vcore", ""):
+                    m_vc = _SQL_MI_VCORE_SKU_RE.match(sku_name)
+                    if m_vc and (tier, fam) not in out["compute"]:
+                        out["compute"].setdefault((tier, fam), {})["payg"] = price / int(m_vc.group(1))
+                    continue
+                out["compute"].setdefault((tier, fam), {})["payg"] = price
+            else:
+                term = _TERM_NAME.get(it.get("reservationTerm", ""))
+                if term and low_s in ("vcore", "1 vcore", ""):
+                    out["compute"].setdefault((tier, fam), {})[term] = price
     return out
 
 
@@ -326,7 +384,7 @@ def load_target_prices(target: str, region: str, currency: str = CURRENCY) -> Di
     if target == "postgresql":
         return parse_prices(fetch_prices(region, currency=currency))
     if target == "sql_mi":
-        return parse_sql_mi_prices(fetch_prices(region, currency=currency, service=SERVICE_SQL_MI))
+        return parse_sql_mi_prices(fetch_sql_mi_prices(region, currency=currency))
     if target == "oracle_vm":
         return parse_vm_prices(fetch_oracle_vm_prices(region, currency=currency))
     if target == "oracle_db_azure":
@@ -342,6 +400,7 @@ def estimate_target_cost(
     egress_gb: float = 0.0,
     ahb: bool = False,
     oracle_byol: bool = False,
+    sql_license_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Unified monthly/annual cost estimator across all targets."""
     if target == "postgresql":
@@ -363,22 +422,66 @@ def estimate_target_cost(
             notes.append(f"No {MODELS_REV[model]} price for {sku['sku']} here: priced pay-as-you-go.")
         compute = vcores * (rates["payg"] * HOURS_PER_MONTH if used == "payg" else rates[used] / _TERM_MONTHS[used])
         payg_compute = vcores * rates["payg"] * HOURS_PER_MONTH
-        lic_rate = 0.0 if ahb else float((prices.get("license") or {}).get(tier) or 0.0)
+
+        # Zone-Redundant compute uplift from Azure's live Zone Redundancy vCore meter (fallback: +60% GP / +60% BC)
+        zr_rate = (prices.get("zr_compute") or {}).get((tier, fam))
+        if ha_enabled:
+            if zr_rate:
+                zr_compute = vcores * float(zr_rate) * HOURS_PER_MONTH
+            else:
+                zr_compute = payg_compute * (0.60 if tier == "General Purpose" else 0.0)
+            if zr_compute > 0:
+                notes.append("Zone-redundant HA uplift applied to compute and storage (ZRS).")
+        else:
+            zr_compute = 0.0
+
+        lic_mode = (sql_license_mode or ("ahb" if ahb else "payg")).lower()
+        exclude_license = ahb or lic_mode in ("ahb", "failover_rights")
+        lic_rate = 0.0 if exclude_license else float((prices.get("license") or {}).get(tier) or 0.0)
         lic_monthly = vcores * lic_rate * HOURS_PER_MONTH
-        if ahb:
+        if lic_mode == "failover_rights":
+            notes.append("Hybrid Failover Rights applied: SQL Server license cost excluded.")
+        elif exclude_license:
             notes.append("Azure Hybrid Benefit applied: SQL Server license cost excluded.")
         elif lic_monthly > 0:
             notes.append("Includes SQL Server license (enable Azure Hybrid Benefit if you bring existing licenses).")
-        sto_rate = float((prices.get("storage_gib") or {}).get(tier) or 0.15)
-        storage = rec["target_storage_gib"] * sto_rate
-        # SQL MI zone redundancy adds ~12.5% compute uplift on GP, included on BC
-        zr_mult = 1.125 if (ha_enabled and tier == "General Purpose") else 1.0
-        if ha_enabled and tier == "General Purpose":
-            notes.append("Zone-redundant HA on SQL MI General Purpose adds ~12.5% compute uplift.")
-        monthly = (compute * zr_mult) + lic_monthly + storage
-        payg_monthly = (payg_compute * zr_mult) + lic_monthly + storage
+
+        # Flexible extra memory on Premium-series above 7 GB/vCore
+        extra_mem_gib = float(rec.get("extra_memory_gib") or 0.0)
+        extra_mem_cost = 0.0
+        if fam == "PremiumSeries" and extra_mem_gib > 0:
+            default_mem_rate = 0.0364 if tier == "Business Critical" else 0.0182
+            addl_mem_rate = float((prices.get("addl_memory") or {}).get(tier) or default_mem_rate)
+            extra_mem_cost = extra_mem_gib * addl_mem_rate * HOURS_PER_MONTH
+            notes.append(f"Premium-series extra memory: +{extra_mem_gib:g} GB above 7 GB/vCore included in compute.")
+
+        # Storage: first 32 GB included free; Zone-Redundant HA uses ZRS storage (2x LRS)
+        base_sto_rate = float((prices.get("storage_gib") or {}).get(tier) or 0.18)
+        if ha_enabled:
+            sto_rate = float((prices.get("zr_storage_gib") or {}).get(tier) or (base_sto_rate * 2.0))
+        else:
+            sto_rate = base_sto_rate
+        billable_gb = max(0, rec["target_storage_gib"] - 32)
+        storage = billable_gb * sto_rate
+
+        # Next-gen GP provisioned IOPS: 3 IOPS/GB included free (min 300), extra IOPS billed at Additional IOPS meter
+        # Business Critical uses local NVMe SSD (4,000 IOPS/vCore) and never charges extra IOPS
+        iops_cost = 0.0
+        if tier == "General Purpose" and prices.get("iops"):
+            included_iops = max(300, 3 * rec["target_storage_gib"])
+            extra_iops = rec.get("extra_iops_to_buy")
+            if extra_iops is None:
+                extra_iops = max(0, int(rec.get("effective_iops") or 0) - included_iops)
+            if extra_iops > 0:
+                iops_cost = extra_iops * float(prices["iops"])
+                notes.append(f"Next-gen GP IOPS: {included_iops:,} free (3/GB) + {extra_iops:,} paid extra IOPS.")
+
+        total_compute = compute + zr_compute + lic_monthly + extra_mem_cost
+        payg_total_compute = payg_compute + zr_compute + lic_monthly + extra_mem_cost
+        monthly = total_compute + storage + iops_cost
+        payg_monthly = payg_total_compute + storage + iops_cost
         return {
-            "model": used, "compute": compute * zr_mult + lic_monthly, "storage": storage, "iops": 0.0,
+            "model": used, "compute": total_compute, "storage": storage, "iops": iops_cost,
             "egress": 0.0, "ha_multiplier": 1, "monthly": monthly, "annual": monthly * 12,
             "payg_monthly": payg_monthly,
             "savings_pct": (1 - monthly / payg_monthly) * 100 if payg_monthly else 0.0,

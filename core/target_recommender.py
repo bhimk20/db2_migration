@@ -110,6 +110,23 @@ def _compute_targets(
     }
 
 
+def _catalog_bounds(skus: List[Dict[str, Any]], default_vcpus: int = 1, default_ram: float = 2.0):
+    """Derives minimum vCPUs and RAM directly from the fetched regional catalog."""
+    if not skus:
+        return default_vcpus, default_ram
+    min_vc = min((int(s["vcpus"]) for s in skus if s.get("vcpus")), default=default_vcpus)
+    min_rm = min((float(s["memory_gib"]) for s in skus if s.get("memory_gib")), default=default_ram)
+    return min_vc, min_rm
+
+
+def _sql_mi_max_memory(sku: Dict[str, Any]) -> float:
+    """Maximum configurable RAM (GiB) for a SQL MI SKU (PremiumSeries supports 7-12 GB/vCore)."""
+    meta = sku.get("meta") or {}
+    if meta.get("flexible_memory") or meta.get("hardware_family") == "PremiumSeries":
+        return float(meta.get("ram_max_gib") or meta.get("max_memory_gib") or round(sku["vcpus"] * 12.0, 1))
+    return float(sku["memory_gib"])
+
+
 def _recommend_sql_mi(
     vcpus: float,
     ram_gb: float,
@@ -122,14 +139,16 @@ def _recommend_sql_mi(
     growth_gb_per_month: Optional[float] = None,
     peak_iops: Optional[float] = None,
     target_cpu_utilization: float = TARGET_CPU_UTILIZATION,
-    sql_mi_tier: str = "Auto",
+    sql_mi_tier: str = "General Purpose",
     ahb: bool = False,
+    sql_license_mode: Optional[str] = None,
     **_,
 ) -> Dict[str, Any]:
     """Sizes Azure SQL Managed Instance from the live/fallback SQL MI catalog."""
+    min_vc, min_rm = _catalog_bounds(catalog)
     t = _compute_targets(
         vcpus, ram_gb, disk_gb,
-        min_vcpus=4, min_ram=20.0,
+        min_vcpus=min_vc, min_ram=min_rm,
         peak_cpu_pct=peak_cpu_pct, working_set_gb=working_set_gb,
         growth_gb_per_month=growth_gb_per_month,
         target_cpu_utilization=target_cpu_utilization,
@@ -139,21 +158,24 @@ def _recommend_sql_mi(
 
     if sql_mi_tier in ("General Purpose", "Business Critical"):
         preferred_tier = sql_mi_tier
-    elif iops_need and iops_need > 20000:
+    elif sql_mi_tier == "Auto" and iops_need and iops_need > 20000:
         preferred_tier = "Business Critical"
     else:
         preferred_tier = "General Purpose"
 
     tier_skus = [s for s in catalog if s["tier"] == preferred_tier] or list(catalog)
-    # Pick the candidate with the fewest vCPUs that meets vCPUs, RAM, and IOPS (if given)
+    # Pick the candidate with the fewest vCPUs that meets vCPUs, RAM (including PremiumSeries flexible memory), and IOPS
     candidates = [
         s for s in tier_skus
         if s["vcpus"] >= t["target_vcpus"]
-        and s["memory_gib"] >= t["target_ram_gib"]
+        and _sql_mi_max_memory(s) >= t["target_ram_gib"]
         and (not iops_need or (s.get("max_iops") or 10**9) >= iops_need)
     ]
     if not candidates:
-        candidates = [s for s in tier_skus if s["vcpus"] >= t["target_vcpus"] and s["memory_gib"] >= t["target_ram_gib"]]
+        candidates = [
+            s for s in tier_skus
+            if s["vcpus"] >= t["target_vcpus"] and _sql_mi_max_memory(s) >= t["target_ram_gib"]
+        ]
     if candidates:
         candidates.sort(key=lambda s: (s["vcpus"], s["memory_gib"]))
         recommended_sku = candidates[0]
@@ -161,14 +183,83 @@ def _recommend_sql_mi(
         tier_skus.sort(key=lambda s: (s["vcpus"], s["memory_gib"]))
         recommended_sku = tier_skus[-1]
 
-    fits = recommended_sku["vcpus"] >= t["target_vcpus"] and recommended_sku["memory_gib"] >= t["target_ram_gib"]
+    sku_meta = recommended_sku.get("meta") or {}
+    is_flex_mem = bool(sku_meta.get("flexible_memory")) or sku_meta.get("hardware_family") == "PremiumSeries"
+    max_mem = _sql_mi_max_memory(recommended_sku)
+    base_flex_mem = recommended_sku["vcpus"] * 7.0
+    if is_flex_mem and t["target_ram_gib"] > base_flex_mem:
+        allocated_ram_gib = round(min(max_mem, t["target_ram_gib"]), 1)
+        extra_memory_gib = max(0.0, round(allocated_ram_gib - base_flex_mem, 1))
+    else:
+        allocated_ram_gib = float(recommended_sku["memory_gib"])
+        extra_memory_gib = 0.0
+
+    fits = recommended_sku["vcpus"] >= t["target_vcpus"] and max_mem >= t["target_ram_gib"]
     capacity_warning = None if fits else (
         f"Needs {t['target_vcpus']} vCores and {t['target_ram_gib']:.0f} GiB RAM, exceeding the largest "
-        f"{preferred_tier} SKU ({recommended_sku['sku']}: {recommended_sku['vcpus']} vCores, {recommended_sku['memory_gib']:.0f} GiB)."
+        f"{preferred_tier} SKU ({recommended_sku['sku']}: {recommended_sku['vcpus']} vCores, {max_mem:.0f} GiB)."
     )
-    ha_enabled = ha_override if ha_override is not None else is_production
-    effective_iops = int(recommended_sku.get("max_iops") or (recommended_sku["vcpus"] * 800))
-    ha_mode = "Zone-Redundant HA" if ha_enabled else "Locally Redundant (Built-in HA)"
+
+    requested_ha = ha_override if ha_override is not None else is_production
+    zone_redundant_supported = recommended_sku.get("zone_redundant", True)
+    zr_downgraded = bool(requested_ha and not zone_redundant_supported)
+    ha_enabled = False if zr_downgraded else requested_ha
+
+    sku_max_iops = int(recommended_sku.get("max_iops") or (
+        recommended_sku["vcpus"] * 4000 if recommended_sku["tier"] == "Business Critical"
+        else min(80000, recommended_sku["vcpus"] * 1600)
+    ))
+    if recommended_sku["tier"] == "General Purpose":
+        has_iops_slider = True
+        arm_min_iops = max(300, int(sku_meta.get("min_iops") or 300))
+        included_iops = min(sku_max_iops, max(arm_min_iops, 3 * t["target_storage_gib"]))
+        if iops_need and iops_need > included_iops:
+            effective_iops = min(sku_max_iops, iops_need)
+            extra_iops = max(0, effective_iops - included_iops)
+        else:
+            effective_iops = included_iops
+            extra_iops = 0
+        iops_note = (
+            f"Next-gen GP includes {included_iops:,} free IOPS (3/GB, min 300) up to {sku_max_iops:,} max "
+            f"(1,600 IOPS/vCore)."
+            + (f" Provisioned +{extra_iops:,} extra paid IOPS for peak + 30%." if extra_iops else "")
+        )
+    else:
+        has_iops_slider = False
+        included_iops = sku_max_iops
+        effective_iops = sku_max_iops
+        extra_iops = 0
+        iops_note = f"Local NVMe SSD (4,000 IOPS/vCore included; up to {sku_max_iops:,} IOPS; no IOPS slider)."
+
+    if ha_enabled:
+        ha_mode = "Zone-Redundant HA"
+        ha_just = "Zone-redundant HA spreads replicas across availability zones."
+    elif zr_downgraded:
+        ha_mode = "Locally Redundant (Built-in HA)"
+        ha_just = "Zone redundancy is not supported in this region. SQL MI includes built-in local HA."
+    else:
+        ha_mode = "Locally Redundant (Built-in HA)"
+        ha_just = "SQL MI includes built-in local HA; zone redundancy is off."
+
+    effective_license_mode = sql_license_mode or ("Azure Hybrid Benefit" if ahb else "Pay-as-you-go")
+    if effective_license_mode == "Hybrid failover rights":
+        lic_note = "Hybrid failover rights enabled (SQL Server license excluded)."
+    elif effective_license_mode == "Azure Hybrid Benefit" or ahb:
+        lic_note = "Azure Hybrid Benefit enabled (SQL Server license excluded)."
+    else:
+        lic_note = "Pay-as-you-go license-included pricing."
+
+    if extra_memory_gib > 0:
+        compute_just = (
+            f"Sized to {recommended_sku['sku']} ({recommended_sku['vcpus']} vCores, {allocated_ram_gib:.1f} GiB RAM = "
+            f"{base_flex_mem:.0f} GiB included + {extra_memory_gib:.1f} GiB flexible memory) "
+            f"from {t['cpu_basis']} and {t['ram_basis']}."
+        )
+    else:
+        compute_just = (
+            f"Sized to {recommended_sku['sku']} ({recommended_sku['vcpus']} vCores, {allocated_ram_gib:.0f} GiB RAM) "
+            f"from {t['cpu_basis']} and {t['ram_basis']}."
+        )
 
     return {
         "target": TARGET_SQL_MI,
@@ -182,7 +273,9 @@ def _recommend_sql_mi(
         "ha_enabled": ha_enabled,
         "preferred_tier": preferred_tier,
         "capacity_warning": capacity_warning,
-        "extra_iops_to_buy": 0,
+        "extra_iops_to_buy": extra_iops,
+        "extra_memory_gib": extra_memory_gib,
+        "has_iops_slider": has_iops_slider,
         "iops_needed": iops_need,
         "connections": None,
         "effective_iops": effective_iops,
@@ -195,15 +288,13 @@ def _recommend_sql_mi(
             "target_cpu_utilization": target_cpu_utilization,
             "sql_mi_tier": sql_mi_tier,
             "ahb": ahb,
+            "sql_license_mode": effective_license_mode,
         },
         "reasoning": {
             "tier_selection": {
                 "tier": recommended_sku["tier"],
                 "family": recommended_sku["family"],
-                "justification": (
-                    f"Selected {recommended_sku['tier']} ({recommended_sku['family']}). "
-                    + ("Azure Hybrid Benefit enabled (SQL Server license excluded)." if ahb else "License-included pricing.")
-                ),
+                "justification": f"Selected {recommended_sku['tier']} ({recommended_sku['family']}). {lic_note}",
             },
             "compute_sizing": {
                 "source_vcpus": vcpus,
@@ -211,25 +302,26 @@ def _recommend_sql_mi(
                 "sku_vcpus": recommended_sku["vcpus"],
                 "source_ram_gb": ram_gb,
                 "target_ram_gib": t["target_ram_gib"],
-                "sku_ram_gib": recommended_sku["memory_gib"],
+                "sku_ram_gib": allocated_ram_gib,
+                "extra_memory_gib": extra_memory_gib,
                 "headroom_label": t["headroom_label"],
-                "justification": f"Sized to {recommended_sku['sku']} ({recommended_sku['vcpus']} vCores, {recommended_sku['memory_gib']:.0f} GiB RAM) from {t['cpu_basis']} and {t['ram_basis']}.",
+                "justification": compute_just,
             },
             "storage_sizing": {
                 "source_disk_gb": disk_gb,
                 "target_storage_gib": t["target_storage_gib"],
                 "overhead_factor": "30%",
                 "baseline_iops": effective_iops,
-                "free_iops": effective_iops,
-                "vm_iops_cap": effective_iops,
+                "free_iops": included_iops,
+                "vm_iops_cap": sku_max_iops,
                 "effective_iops": effective_iops,
-                "iops_justification": f"SQL MI {recommended_sku['tier']} provides up to ~{effective_iops:,} IOPS.",
+                "iops_justification": iops_note,
                 "justification": f"Sized to {t['target_storage_gib']:,} GiB in 32 GiB increments (+30% headroom for tempdb/growth).",
             },
             "high_availability": {
                 "enabled": ha_enabled,
                 "mode": ha_mode,
-                "justification": "Zone-redundant HA spreads replicas across availability zones." if ha_enabled else "SQL MI includes built-in local HA; zone redundancy is off.",
+                "justification": ha_just,
             },
         },
     }
@@ -251,17 +343,20 @@ def _recommend_oracle_paas(
     **_,
 ) -> Dict[str, Any]:
     """Sizes Oracle Database@Azure (Autonomous Database Serverless ECPUs by default, Exadata for huge footprints)."""
+    min_vc, min_rm = _catalog_bounds(catalog)
     t = _compute_targets(
         vcpus, ram_gb, disk_gb,
-        min_vcpus=2, min_ram=8.0,
+        min_vcpus=min_vc, min_ram=min_rm,
         peak_cpu_pct=peak_cpu_pct, working_set_gb=working_set_gb,
         growth_gb_per_month=growth_gb_per_month,
         target_cpu_utilization=target_cpu_utilization,
-        storage_step_gib=1024, min_storage_gib=1024,  # 1 TB minimum storage allocation unit on ADB-S
+        storage_step_gib=1, min_storage_gib=20,  # ATP starts at 20 GiB (1 GiB steps < 1 TB; 1 TB steps >= 1 TB)
     )
-    # Autonomous Serverless: 1 ECPU ≈ 1 vCPU thread (~2 GiB RAM/ECPU); bump ECPUs if RAM demands more
+    if t["target_storage_gib"] >= 1024:
+        t["target_storage_gib"] = int(math.ceil(t["target_storage_gib"] / 1024) * 1024)
+    # Autonomous Serverless: 1 ECPU ≈ 1 vCPU thread (~2 GiB RAM/ECPU); supports up to 512 ECPUs
     ecpu_for_ram = int(math.ceil(t["target_ram_gib"] / 2.0))
-    target_ecpus = max(t["target_vcpus"], min(256, ecpu_for_ram))
+    target_ecpus = max(t["target_vcpus"], min(512, ecpu_for_ram))
     iops_need = int(math.ceil(peak_iops * 1.3)) if peak_iops and peak_iops > 0 else None
 
     adb_skus = sorted(
@@ -303,6 +398,7 @@ def _recommend_oracle_paas(
         "preferred_tier": recommended_sku["tier"],
         "capacity_warning": capacity_warning,
         "extra_iops_to_buy": 0,
+        "has_iops_slider": False,
         "iops_needed": iops_need,
         "connections": None,
         "effective_iops": effective_iops,
@@ -342,8 +438,12 @@ def _recommend_oracle_paas(
                 "free_iops": effective_iops,
                 "vm_iops_cap": effective_iops,
                 "effective_iops": effective_iops,
-                "iops_justification": f"Exadata-backed storage delivers up to ~{effective_iops:,} IOPS.",
-                "justification": f"Sized to {t['target_storage_gib']:,} GiB (1 TB increments, +30% FRA/redo headroom).",
+                "iops_justification": f"IOPS scale automatically with ECPU on Exadata RDMA storage (up to ~{effective_iops:,} IOPS; no IOPS slider).",
+                "justification": (
+                    f"Sized to {t['target_storage_gib']:,} GiB (ATP 20 GiB–1 TB in 1 GiB increments, +30% FRA/redo headroom)."
+                    if t["target_storage_gib"] < 1024
+                    else f"Sized to {t['target_storage_gib']:,} GiB (1 TB increments above 1 TB, +30% FRA/redo headroom)."
+                ),
             },
             "high_availability": {
                 "enabled": ha_enabled,
@@ -373,9 +473,10 @@ def _recommend_oracle_vm(
     Minimizes active vCPUs first (preferring constrained-core VMs like E16-4ds_v5 / E32-8bds_v5)
     so Oracle processor licensing stays as low as possible while meeting RAM and IOPS targets.
     """
+    min_vc, min_rm = _catalog_bounds(catalog)
     t = _compute_targets(
         vcpus, ram_gb, disk_gb,
-        min_vcpus=2, min_ram=16.0,
+        min_vcpus=min_vc, min_ram=min_rm,
         peak_cpu_pct=peak_cpu_pct, working_set_gb=working_set_gb,
         growth_gb_per_month=growth_gb_per_month,
         target_cpu_utilization=target_cpu_utilization,
@@ -430,6 +531,7 @@ def _recommend_oracle_vm(
         "preferred_tier": recommended_sku["tier"],
         "capacity_warning": capacity_warning,
         "extra_iops_to_buy": extra_iops,
+        "has_iops_slider": True,
         "iops_needed": iops_need,
         "connections": None,
         "effective_iops": effective_iops,
@@ -508,7 +610,7 @@ def recommend_cpu_profile(
     working_set_gb: Optional[float] = None,
     growth_gb_per_month: Optional[float] = None,
     peak_iops: Optional[float] = None,
-    sql_mi_tier: str = "Auto",
+    sql_mi_tier: str = "General Purpose",
     source_cpu_profile: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
@@ -517,9 +619,15 @@ def recommend_cpu_profile(
     """
     enriched = enrich_catalog_cpu_meta(catalog)
     archs, gens = available_cpu_options(enriched)
+    pool = (
+        [s for s in enriched if s.get("tier") != "Burstable"]
+        if (target == TARGET_POSTGRESQL and is_production)
+        else enriched
+    ) or enriched
+    min_vc, min_rm = _catalog_bounds(pool)
     t = _compute_targets(
         vcpus, ram_gb, disk_gb,
-        min_vcpus=2, min_ram=8.0,
+        min_vcpus=min_vc, min_ram=min_rm,
         peak_cpu_pct=peak_cpu_pct, working_set_gb=working_set_gb,
         growth_gb_per_month=growth_gb_per_month,
         target_cpu_utilization=TARGET_CPU_UTILIZATION,
@@ -554,19 +662,28 @@ def recommend_cpu_profile(
         if not is_production and _has(gen="B-Series"):
             rec_arch = next((s["cpu_arch"] for s in enriched if s["series_gen"] == "B-Series"), "Intel")
             rec_gen = "B-Series"
-            rationale = "Non-production workload: Burstable (B-Series) minimizes dev/test compute cost."
-        elif (iops_need > 6400 or platform == "IBM Power / AIX") and _has("Intel", "v6"):
-            rec_arch, rec_gen = "Intel", "v6"
+            rationale = "Non-production workload: Burstable (B-Series, Premium SSD v1) minimizes dev/test compute cost."
+        elif (iops_need > 6400 or platform == "IBM Power / AIX") and (_has("Intel", "v6") or _has("AMD", "v6")):
+            if _has("Intel", "v6"):
+                rec_arch, rec_gen = "Intel", "v6"
+            else:
+                rec_arch, rec_gen = "AMD", "v6"
             rationale = (
-                "Intel v6 (Emerald Rapids) offers higher per-vCore VM IOPS ceilings and newer single-thread performance "
-                "for high-IOPS or POWER-migrated workloads."
+                f"{rec_arch} v6 offers higher per-vCore VM IOPS ceilings and newer single-thread performance "
+                "for high-IOPS or POWER-migrated workloads (Premium SSD v2: 3,000 free IOPS, 125 MB/s free throughput)."
+            )
+        elif _has("AMD", "v5"):
+            rec_arch, rec_gen = "AMD", "v5"
+            rationale = (
+                "AMD v5 (EPYC Milan) is the Azure Portal production baseline with Zone-Redundant HA "
+                "and Premium SSD v2 (3,000 free IOPS, 125 MB/s free throughput)."
             )
         elif _has("Intel", "v5"):
             rec_arch, rec_gen = "Intel", "v5"
-            rationale = "Intel v5 (Ice Lake) is the GA production baseline with full Zone-Redundant HA and VNet support."
-        elif _has("AMD", "v5"):
-            rec_arch, rec_gen = "AMD", "v5"
-            rationale = "AMD v5 (EPYC Milan) is the available production v5 series in this region."
+            rationale = (
+                "Intel v5 (Ice Lake) is a GA production baseline with Zone-Redundant HA "
+                "and Premium SSD v2 (3,000 free IOPS, 125 MB/s free throughput)."
+            )
         elif gens:
             rec_gen = next((g for g in gens if g != "B-Series"), gens[0])
             rec_arch = next((s["cpu_arch"] for s in enriched if s["series_gen"] == rec_gen), rec_arch)
@@ -574,20 +691,55 @@ def recommend_cpu_profile(
 
     elif target == TARGET_SQL_MI:
         rec_arch = "Intel"
-        if ram_ratio > 7.0 and _has("Intel", "Premium-series Memory-optimized"):
+        tier_filter = (
+            sql_mi_tier if sql_mi_tier in ("General Purpose", "Business Critical")
+            else ("Business Critical" if sql_mi_tier == "Auto" and iops_need > 20000 else "General Purpose")
+        )
+        tier_pool = [s for s in enriched if s["tier"] == tier_filter] or enriched
+
+        def _fit_series(series_name: str) -> Optional[Dict[str, Any]]:
+            matches = sorted(
+                (
+                    s for s in tier_pool
+                    if s["series_gen"] == series_name
+                    and s["vcpus"] >= t["target_vcpus"]
+                    and _sql_mi_max_memory(s) >= t["target_ram_gib"]
+                    and (not iops_need or (s.get("max_iops") or 10**9) >= iops_need)
+                    and (s.get("max_storage_gib") or 10**9) >= t["target_storage_gib"]
+                ),
+                key=lambda s: (s["vcpus"], s["memory_gib"]),
+            )
+            return matches[0] if matches else None
+
+        fit_gen5 = _fit_series("Gen5")
+        fit_prem = _fit_series("Premium-series")
+        fit_mo = _fit_series("Premium-series Memory-optimized")
+        base_vc = fit_gen5["vcpus"] if fit_gen5 else 10**9
+        prem_vc = fit_prem["vcpus"] if fit_prem else 10**9
+
+        if fit_mo and fit_mo["vcpus"] < min(base_vc, prem_vc):
             rec_gen = "Premium-series Memory-optimized"
-            rationale = f"High RAM-to-vCore ratio ({ram_ratio:.1f}:1 > 7:1): Memory-optimized gives 13.6 GiB/vCore without overbuying vCores."
-        elif (
-            ram_ratio > 5.1
+            rationale = (
+                f"Catalog fit: Memory-optimized satisfies {t['target_ram_gib']:.0f} GiB RAM in {fit_mo['vcpus']} vCores "
+                f"(fewer vCores than Gen5/Premium-series)."
+            )
+        elif fit_prem and (
+            fit_prem["vcpus"] < base_vc
+            or fit_gen5 is None
             or iops_need > 15000
-            or (sql_mi_tier == "Business Critical" and t["target_storage_gib"] > 4096)
             or platform == "IBM Power / AIX"
-        ) and _has("Intel", "Premium-series"):
+        ):
             rec_gen = "Premium-series"
-            rationale = "Elevated RAM, IOPS, or storage demand: Premium-series provides 7 GiB/vCore on newer Intel Ice Lake/Emerald Rapids cores."
-        elif _has("Intel", "Gen5"):
+            rationale = (
+                f"Catalog fit: Premium-series satisfies compute, memory, IOPS, and storage in {fit_prem['vcpus']} vCores "
+                "on newer Intel Ice Lake hardware."
+            )
+        elif fit_gen5:
             rec_gen = "Gen5"
-            rationale = "Standard OLTP footprint: Standard-series (Gen5) provides 5.1 GiB/vCore at the lowest baseline vCore cost."
+            rationale = (
+                f"Catalog fit: Gen5 satisfies {t['target_vcpus']} vCores and {t['target_ram_gib']:.0f} GiB RAM "
+                f"in {fit_gen5['vcpus']} vCores ({fit_gen5['memory_gib']:.0f} GiB) at the lowest baseline cost."
+            )
         else:
             rec_gen = gens[0] if gens else "Gen5"
             rationale = f"Selected {rec_gen} from available regional SQL MI hardware families."
@@ -610,9 +762,9 @@ def recommend_cpu_profile(
 
     elif target == TARGET_ORACLE_PAAS:
         ecpu_need = max(t["target_vcpus"], int(math.ceil(t["target_ram_gib"] / 2.0)))
-        if ecpu_need <= 256 and iops_need <= 100000 and _has("Managed", "Autonomous Serverless"):
+        if ecpu_need <= 512 and iops_need <= 100000 and _has("Managed", "Autonomous Serverless"):
             rec_arch, rec_gen = "Managed", "Autonomous Serverless"
-            rationale = "Workload fits within Autonomous Database Serverless (≤256 ECPUs) for elastic ECPU scaling on managed Exadata."
+            rationale = "Workload fits within Autonomous Database Serverless (≤512 ECPUs) for elastic ECPU scaling on managed Exadata."
         elif _has("AMD", "Exadata X11M"):
             rec_arch, rec_gen = "AMD", "Exadata X11M"
             rationale = "Large or ultra-high-IOPS Oracle estate: Exadata X11M (AMD EPYC) offers the latest generation throughput and scale."
@@ -654,7 +806,7 @@ def recommend_target(
         working_set_gb=kwargs.get("working_set_gb"),
         growth_gb_per_month=kwargs.get("growth_gb_per_month"),
         peak_iops=kwargs.get("peak_iops"),
-        sql_mi_tier=kwargs.get("sql_mi_tier", "Auto"),
+        sql_mi_tier=kwargs.get("sql_mi_tier", "General Purpose"),
         source_cpu_profile=source_cpu_profile,
     )
 
@@ -688,6 +840,26 @@ def recommend_target(
             catalog=filtered_catalog,
         )
         rec["target"] = TARGET_POSTGRESQL
+        pg_tier = rec["recommended_sku"].get("tier", "")
+        is_burstable = pg_tier == "Burstable"
+        rec["storage_type"] = "Premium SSD (v1)" if is_burstable else "Premium SSD v2"
+        rec["has_iops_slider"] = not is_burstable
+        sto_why = (rec.get("reasoning") or {}).get("storage_sizing")
+        if sto_why is not None:
+            sto_why["storage_type"] = rec["storage_type"]
+            if is_burstable:
+                sto_why["iops_justification"] = (
+                    f"Burstable uses Premium SSD (v1) (not Premium SSD v2), delivering up to "
+                    f"{rec['effective_iops']:,} effective IOPS."
+                )
+                sto_why["justification"] = sto_why.get("justification", "").replace(
+                    "Premium SSD v2", "Premium SSD (v1)"
+                )
+            elif "125 MB/s" not in sto_why.get("iops_justification", ""):
+                sto_why["iops_justification"] = (
+                    sto_why.get("iops_justification", "")
+                    + " Premium SSD v2 includes 3,000 free IOPS and 125 MB/s free throughput."
+                )
     elif target == TARGET_SQL_MI:
         rec = _recommend_sql_mi(catalog=filtered_catalog, **kwargs)
     elif target == TARGET_ORACLE_PAAS:

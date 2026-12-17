@@ -98,8 +98,9 @@ def test_parse_arm_sql_mi_capabilities():
     gp4 = by_sku["GP_Gen5_4"]
     assert gp4["tier"] == "General Purpose"
     assert gp4["memory_gib"] == pytest.approx(20.4)
-    assert gp4["max_storage_gib"] == 16384
+    assert gp4["max_storage_gib"] == 2048
     assert gp4["meta"]["hardware_family"] == "Gen5"
+    assert by_sku["GP_Gen5_8"]["max_storage_gib"] == 8192
 
     gp_prem = by_sku["GP_PremiumSeries_8"]
     assert gp_prem["zone_redundant"] is False
@@ -369,3 +370,32 @@ def test_filter_catalog_by_cpu_pref():
     full_fb, note = ac.filter_catalog_by_cpu_pref(catalog, "ARM", "v9")
     assert len(full_fb) == 3
     assert note and "ARM" in note and "v9" in note
+
+
+def test_portal_aligned_fallback_catalogs():
+    # SQL MI: exact Gen5 vs PremiumSeries vCore ticks & canadaeast zone_redundant=False
+    mi_cc = ac._fallback_catalog(ac.TARGET_SQL_MI, region="canadacentral")
+    gen5_vc = sorted({s["vcpus"] for s in mi_cc if s["tier"] == "General Purpose" and s["meta"]["hardware_family"] == "Gen5"})
+    prem_vc = sorted({s["vcpus"] for s in mi_cc if s["tier"] == "General Purpose" and s["meta"]["hardware_family"] == "PremiumSeries"})
+    assert gen5_vc == [4, 8, 16, 24, 32, 40, 64, 80]
+    assert prem_vc == [4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 56, 64, 80, 96, 128]
+    assert all(s["zone_redundant"] is True for s in mi_cc)
+    mi_ce = ac._fallback_catalog(ac.TARGET_SQL_MI, region="canadaeast")
+    assert all(s["zone_redundant"] is False for s in mi_ce)
+
+    # Oracle Database@Azure: 2-512 ECPU steps and has_iops_slider=False
+    ora_paas = ac._fallback_catalog(ac.TARGET_ORACLE_PAAS)
+    adb = [s for s in ora_paas if s["meta"].get("deployment") == "autonomous_serverless"]
+    ecpus = [s["vcpus"] for s in adb]
+    assert ecpus[0] == 2 and ecpus[-1] == 512 and 384 in ecpus
+    assert all(s["meta"]["has_iops_slider"] is False for s in adb)
+
+    # Oracle on Azure VMs: Ebdsv5 uncached IOPS ceilings (20k-230k) & M-series fallback entries
+    assert ac._ORACLE_VM_IOPS_EBDSV5 == {4: 20000, 8: 40000, 16: 70000, 32: 140000, 64: 230000}
+    ora_vm = {s["sku"]: s for s in ac._fallback_catalog(ac.TARGET_ORACLE_VM)}
+    assert ora_vm["Standard_E32bds_v5"]["max_iops"] == 140000
+    assert ora_vm["Standard_E64bds_v5"]["max_iops"] == 230000
+    for m_sku, expected_iops in (("Standard_M8ms", 5000), ("Standard_M16ms", 10000), ("Standard_M32ls", 20000), ("Standard_M64ms", 40000)):
+        assert m_sku in ora_vm
+        assert ora_vm[m_sku]["family"] == "M-series"
+        assert ora_vm[m_sku]["max_iops"] == expected_iops

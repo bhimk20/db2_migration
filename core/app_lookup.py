@@ -312,6 +312,7 @@ def generate_app_excel_bytes(
     price_model="",
     target_label="Azure Database for PostgreSQL Flexible Server",
     catalog_source="",
+    all_targets_summary=None,
     **kwargs,
 ):
     """Generates a concise, table-first Excel sizing report matching DB2 assessment."""
@@ -374,6 +375,9 @@ def generate_app_excel_bytes(
                 row["Warning"] = o["capacity_warning"]
             rec_rows.append(row)
         export["Recommendation"] = pd.DataFrame(rec_rows)
+
+    if all_targets_summary:
+        export["All Targets Comparison"] = pd.DataFrame(all_targets_summary)
 
     export["Servers"] = servers_df if not servers_df.empty else pd.DataFrame([{"Message": "No host servers mapped"}])
     export["App Summary"] = pd.DataFrame([

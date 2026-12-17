@@ -33,10 +33,15 @@ def _cached_public_catalog(target: str, region: str, cache_bust: int = 0) -> Tup
 
 def get_regional_catalog(target: str, region: str) -> Tuple[List[Dict[str, Any]], str]:
     """Loads regional SKUs using in-app Azure auth (if signed in) or cached public pricing APIs."""
-    auth_state = st.session_state.get("azure_auth")
-    cache_bust = int(st.session_state.get("catalog_cache_bust", 0))
+    ss = st.session_state
+    auth_state = ss.get("azure_auth")
+    cache_bust = int(ss.get("catalog_cache_bust", 0))
     if auth_state and auth_state.get("subscription_id"):
-        return load_catalog(target, region, auth_state=auth_state)
+        arm_cache = ss.setdefault("_arm_catalog_cache", {})
+        ckey = (target, region, auth_state["subscription_id"], cache_bust)
+        if ckey not in arm_cache:
+            arm_cache[ckey] = load_catalog(target, region, auth_state=auth_state)
+        return arm_cache[ckey]
     return _cached_public_catalog(target, region, cache_bust)
 
 
@@ -72,6 +77,7 @@ def cost_for(
     target: str = TARGET_POSTGRESQL,
     ahb: bool = False,
     oracle_byol: bool = False,
+    sql_license_mode: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Cost estimate of one recommendation, or None (with a warning) when prices cannot be read."""
     try:
@@ -83,6 +89,7 @@ def cost_for(
             egress_gb=0.0,
             ahb=ahb,
             oracle_byol=oracle_byol,
+            sql_license_mode=sql_license_mode,
         )
     except PricingError as exc:
         if warn:
@@ -91,11 +98,11 @@ def cost_for(
 
 
 def money(value: float) -> str:
-    return f"${value:,.0f} {CURRENCY}"
+    return f"CA${value:,.0f}"
 
 
-PRICING_CAPTION = ("Estimate, not a quote. Counts compute, storage, paid extra IOPS and the HA standby. "
-                   "Backup storage is not included yet. Hybrid Benefit does not apply to PostgreSQL.")
+PRICING_CAPTION = ("All costs are shown in CAD (estimate, not a quote). Counts compute, storage, paid extra IOPS "
+                   "and the HA standby. Backup storage is not included yet.")
 
 
 def workload_measurements_expander(
@@ -238,6 +245,7 @@ def render_recommendation_cards(
     target: str = TARGET_POSTGRESQL,
     ahb: bool = False,
     oracle_byol: bool = False,
+    sql_license_mode: Optional[str] = None,
 ) -> Tuple[Dict[str, Optional[Dict[str, Any]]], Optional[Dict[str, Any]]]:
     """Render the 3 colored recommendation cards (Conservative, Balanced, Lean) and return (costs, balanced_cost)."""
     costs = {
@@ -249,6 +257,7 @@ def render_recommendation_cards(
             target=target,
             ahb=ahb,
             oracle_byol=oracle_byol,
+            sql_license_mode=sql_license_mode,
         )
         for name, item in options.items()
     }
@@ -279,7 +288,7 @@ def render_recommendation_cards(
                         sign = "+" if diff > 0 else "-"
                         cost_delta, delta_color = f"{sign}{money(abs(diff))}/mo vs Balanced", "inverse"
                 st.metric(
-                    "Estimated monthly",
+                    "Estimated monthly (CAD)",
                     f"~{money(c_['monthly'])}",
                     cost_delta,
                     delta_color=delta_color,
@@ -287,7 +296,7 @@ def render_recommendation_cards(
                 )
             else:
                 st.metric(
-                    "Estimated monthly",
+                    "Estimated monthly (CAD)",
                     "Unavailable",
                     "Pricing unavailable",
                     delta_color="off",
@@ -304,10 +313,18 @@ def render_recommendation_cards(
                 st.markdown(f"**{o['target_storage_gib']:,} GiB**")
             with spec_r, st.container(gap=None):
                 st.caption("Memory")
-                st.markdown(f"**{s['memory_gib']} GiB**")
+                alloc_ram = (o.get("reasoning", {}).get("compute_sizing") or {}).get("sku_ram_gib", s["memory_gib"])
+                extra_mem = float(o.get("extra_memory_gib") or 0.0)
+                if extra_mem > 0:
+                    st.markdown(f"**{alloc_ram:g} GiB** (+{extra_mem:g} flex)")
+                else:
+                    st.markdown(f"**{s['memory_gib']} GiB**")
                 st.space("small")
                 st.caption("Effective IOPS")
-                st.markdown(f"**{o['effective_iops']:,.0f}**")
+                if o.get("has_iops_slider") is False:
+                    st.markdown(f"**{o['effective_iops']:,.0f} (included)**")
+                else:
+                    st.markdown(f"**{o['effective_iops']:,.0f}**")
             if o.get("capacity_warning"):
                 st.warning(o["capacity_warning"], icon=":material/warning:")
     return costs, balanced_cost
