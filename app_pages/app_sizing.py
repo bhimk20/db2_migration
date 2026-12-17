@@ -50,6 +50,7 @@ WIZ_KEEP = (
     "cfg_ahb_",
     "cfg_byol_",
     "cfg_env_",
+    "cfg_ha_",
     "cfg_domain_",
     "peak_cpu_",
     "ws_",
@@ -209,7 +210,7 @@ fq = servers_df["Server FQDN"].fillna("")
 server_domains = fq.map(extract_domain_from_fqdn)
 domain_list = sorted(set(server_domains))
 auto_prod = (env.lower() == "production") or (crit.lower() in ["critical", "high"])
-env_key, dom_key = f"cfg_env_{k}", f"cfg_domain_{k}"
+env_key, ha_key, dom_key = f"cfg_env_{k}", f"cfg_ha_{k}", f"cfg_domain_{k}"
 target_key = f"cfg_target_{k}"
 sqlmi_tier_key, ahb_key, sqlmi_lic_key, byol_key = (
     f"cfg_sqlmi_tier_{k}",
@@ -220,6 +221,7 @@ sqlmi_tier_key, ahb_key, sqlmi_lic_key, byol_key = (
 if isinstance(ss.get(env_key), str):
     ss[env_key] = ss[env_key] == "Production"
 ss.setdefault(env_key, auto_prod)
+ss.setdefault(ha_key, bool(ss[env_key]))
 ss.setdefault(target_key, TARGET_POSTGRESQL)
 ss.setdefault(sqlmi_tier_key, "General Purpose")
 if ss.get(sqlmi_tier_key) not in SQL_MI_TIERS:
@@ -365,20 +367,24 @@ source_cpu_profile = summarize_source_cpu_profile(filtered_servers_df)
 
 # ---------------- ALL-SERVICES COMPARISON CARD ----------------
 with st.container(border=True):
-    cmp_h, cmp_ha = st.columns([4, 2], vertical_alignment="center")
+    cmp_h, cmp_ha = st.columns([3, 3], vertical_alignment="center")
     with cmp_h:
         st.markdown("#### Compare Azure database services")
         st.caption("Recommendations for every supported Azure database service. Compare options below and select one to customize or export.")
     with cmp_ha:
         with st.container(horizontal=True, horizontal_alignment="right"):
             is_prod_workload = st.toggle(
-                "Production workload (adds HA)",
+                "Production workload",
                 key=env_key,
-                help="Switch on to get a high-availability (zone-redundant) setup across all database services.",
+                help="Controls production vs. dev/test compute tiers (e.g. General Purpose vs. Burstable on PostgreSQL).",
+            )
+            ha_enabled = st.toggle(
+                "Zone-redundant HA",
+                key=ha_key,
+                help="Switch off to size as single-zone / locally redundant without zone-redundant standby charges.",
             )
 
-    ha_enabled = is_prod_workload
-    ha_option = "Zone-Redundant HA (Dual-Zone Standby)" if is_prod_workload else "Standalone (Single Zone)"
+    ha_option = "Zone-Redundant HA (Dual-Zone Standby)" if ha_enabled else "Standalone (Single Zone)"
     region_, model_ = pricing_controls("app_sizing")
 
     all_catalogs = {}
