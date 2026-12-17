@@ -30,6 +30,24 @@ ARM_BASE_URL = "https://management.azure.com"
 LOGIN_BASE_URL = "https://login.microsoftonline.com"
 _USER_AGENT = "db2-migration-sizing"
 
+# Process-scoped in-memory auth cache so browser refreshes on localhost stay signed in
+# without ever writing tokens to disk. Cleared on Sign out or process exit.
+_MEM_AUTH_STATE: Optional[Dict[str, Any]] = None
+
+
+def get_cached_auth_state() -> Optional[Dict[str, Any]]:
+    return _MEM_AUTH_STATE
+
+
+def set_cached_auth_state(state: Optional[Dict[str, Any]]) -> None:
+    global _MEM_AUTH_STATE
+    _MEM_AUTH_STATE = state
+
+
+def clear_cached_auth_state() -> None:
+    global _MEM_AUTH_STATE
+    _MEM_AUTH_STATE = None
+
 
 class AzureAuthError(RuntimeError):
     """Raised when Entra ID OAuth2 or ARM subscription discovery fails."""

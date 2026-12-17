@@ -52,7 +52,7 @@ def test_recommend_sql_mi_auto_gp_bc_and_ahb():
     assert rec_gp["recommended_sku"]["tier"] == "General Purpose"
     assert rec_gp["target_storage_gib"] % 32 == 0
     assert rec_gp["inputs"]["ahb"] is False
-    assert "License-included" in rec_gp["reasoning"]["tier_selection"]["justification"]
+    assert "license-included" in rec_gp["reasoning"]["tier_selection"]["justification"].lower()
 
     # Auto with high peak IOPS (>20,000 after 1.3x) -> Business Critical
     rec_auto_bc = recommend_target(
@@ -149,6 +149,10 @@ def test_family_key_amd_and_intel():
     assert ap.family_key("Standard_D4ads_v5") == "Dadsv5"
     assert ap.family_key("Standard_D4ds_v5") == "Ddsv5"
     assert ap.family_key("Standard_E8ads_v5") == "Eadsv5"
+    assert ap.family_key("Standard_D4ads_v6") == "Dadsv6"
+    assert ap.family_key("Standard_D4as_v6") == "Dasv6"
+    assert ap.family_key("Standard_D4ds_v6") == "Ddsv6"
+    assert ap.family_key("Standard_D4s_v6") == "Dsv6"
 
 
 def test_recommend_target_cpu_pref_and_fallback_note():
@@ -231,7 +235,12 @@ def test_recommend_cpu_profile_all_targets():
     mi_prem = recommend_cpu_profile(TARGET_SQL_MI, mi_cat, vcpus=8, ram_gb=40, disk_gb=500)
     assert (mi_prem["recommended_arch"], mi_prem["recommended_series"]) == ("Intel", "Premium-series")
 
-    mi_mo = recommend_cpu_profile(TARGET_SQL_MI, mi_cat, vcpus=8, ram_gb=64, disk_gb=500)
+    # 64 GB -> 80 GiB target RAM fits within 8-vCore Premium-series flexible memory (up to 96 GiB)
+    mi_flex = recommend_cpu_profile(TARGET_SQL_MI, mi_cat, vcpus=8, ram_gb=64, disk_gb=500)
+    assert (mi_flex["recommended_arch"], mi_flex["recommended_series"]) == ("Intel", "Premium-series")
+
+    # 85 GB -> 106.3 GiB target RAM exceeds 96 GiB Premium-series flex cap -> Memory-optimized (108.8 GiB)
+    mi_mo = recommend_cpu_profile(TARGET_SQL_MI, mi_cat, vcpus=8, ram_gb=85, disk_gb=500)
     assert (mi_mo["recommended_arch"], mi_mo["recommended_series"]) == ("Intel", "Premium-series Memory-optimized")
 
     # Oracle on Azure VMs: high-IOPS Ebdsv5, memory-heavy constrained-core, balanced AMD v5
@@ -295,7 +304,7 @@ def test_manual_cpu_override_preserves_recommendation_and_populates_details():
     rec = recommend_target(
         TARGET_POSTGRESQL,
         catalog=mixed_pg,
-        cpu_arch="AMD",
+        cpu_arch="Intel",
         series_gen="v5",
         vcpus=4,
         ram_gb=16,
@@ -303,9 +312,9 @@ def test_manual_cpu_override_preserves_recommendation_and_populates_details():
     )
     cpu_rec = rec["cpu_recommendation"]
     assert cpu_rec["overridden"] is True
-    assert cpu_rec["recommended_arch"] == "Intel"
+    assert cpu_rec["recommended_arch"] == "AMD"
     assert cpu_rec["recommended_series"] == "v5"
-    assert cpu_rec["selected_arch"] == "AMD"
+    assert cpu_rec["selected_arch"] == "Intel"
     assert cpu_rec["selected_series"] == "v5"
     assert cpu_rec["processor"]
     assert "vCores" in cpu_rec["cores_summary"] and "GiB RAM" in cpu_rec["cores_summary"]
@@ -397,22 +406,40 @@ def test_parse_multi_target_prices():
 
 
 def test_estimate_target_cost_sql_mi():
-    prices = ap.parse_sql_mi_prices(SQL_MI_ITEMS)
+    prices = ap.parse_sql_mi_prices(SQL_MI_ITEMS + [
+        {
+            "type": "Consumption",
+            "productName": "SQL Managed Instance General Purpose - Compute Gen5",
+            "skuName": "vCore ZR Zone Redundancy",
+            "meterName": "Zone Redundancy vCore",
+            "retailPrice": 0.09,
+        },
+        {
+            "type": "Consumption",
+            "productName": "SQL Managed Instance General Purpose - Storage",
+            "skuName": "Additional IOPS",
+            "meterName": "Additional IOPS",
+            "retailPrice": 0.05,
+        },
+    ])
     rec = {
         "recommended_sku": {"sku": "GP_Gen5_4", "tier": "General Purpose", "vcpus": 4, "meta": {"hardware_family": "Gen5"}},
         "target_storage_gib": 128,
+        "effective_iops": 1000,
         "ha_enabled": True,
     }
-    # GP with ZR HA (1.125x compute uplift) and SQL license included
+    # GP with ZR HA (live ZR vCore meter + 2x ZRS storage after 32 GB free) + SQL license + Next-gen GP extra IOPS (3/GB free)
     payg = ap.estimate_target_cost(TARGET_SQL_MI, rec, prices, model="payg", ahb=False)
-    expected_compute = 4 * 0.15 * 730 * 1.125
+    expected_compute = 4 * (0.15 + 0.09) * 730
     expected_lic = 4 * 0.10 * 730
-    expected_sto = 128 * 0.15
-    assert payg["monthly"] == pytest.approx(expected_compute + expected_lic + expected_sto)
+    expected_sto = (128 - 32) * (0.15 * 2)
+    expected_iops = (1000 - 3 * 128) * 0.05
+    assert payg["iops"] == pytest.approx(expected_iops)
+    assert payg["monthly"] == pytest.approx(expected_compute + expected_lic + expected_sto + expected_iops)
 
     # AHB removes license cost
     ahb_est = ap.estimate_target_cost(TARGET_SQL_MI, rec, prices, model="payg", ahb=True)
-    assert ahb_est["monthly"] == pytest.approx(expected_compute + expected_sto)
+    assert ahb_est["monthly"] == pytest.approx(expected_compute + expected_sto + expected_iops)
     assert ahb_est["monthly"] < payg["monthly"]
 
     # 1-year reserved applies discount
@@ -474,3 +501,75 @@ def test_estimate_target_cost_oracle_db_azure_and_invalid():
 
     with pytest.raises(ap.PricingError, match="Unsupported pricing target"):
         ap.estimate_target_cost("unknown", rec, prices)
+
+
+def test_portal_aligned_sql_mi_flex_mem_bc_iops_failover_and_canadaeast():
+    # PremiumSeries flexible memory (7-12 GB/vCore): 8 vCores with 64 GB source RAM -> 80 GiB target = 56 base + 24 extra
+    rec_flex = recommend_target(
+        TARGET_SQL_MI,
+        vcpus=8,
+        ram_gb=64,
+        disk_gb=200,
+        sql_mi_tier="General Purpose",
+        ha_override=False,
+    )
+    assert rec_flex["recommended_sku"]["sku"] == "GP_PremiumSeries_8"
+    assert rec_flex["extra_memory_gib"] == pytest.approx(24.0)
+    assert rec_flex["has_iops_slider"] is True
+
+    prices = ap.parse_sql_mi_prices(SQL_MI_ITEMS + [
+        {"type": "Consumption", "productName": "SQL Managed Instance General Purpose - Compute Premium-series",
+         "meterName": "vCore", "retailPrice": 0.20},
+        {"type": "Consumption", "productName": "SQL Managed Instance General Purpose - Compute Premium-series",
+         "meterName": "Addl Memory", "retailPrice": 0.02},
+        {"type": "Consumption", "productName": "SQL Managed Instance General Purpose - Storage",
+         "skuName": "Additional IOPS", "meterName": "Additional IOPS", "retailPrice": 0.05},
+    ])
+    est_flex = ap.estimate_target_cost(TARGET_SQL_MI, rec_flex, prices, model="payg", sql_license_mode="failover_rights")
+    expected_compute = 8 * 0.20 * 730 + 24.0 * 0.02 * 730
+    assert est_flex["compute"] == pytest.approx(expected_compute)
+    assert any("Failover Rights" in n for n in est_flex["notes"])
+    assert any("extra memory" in n.lower() for n in est_flex["notes"])
+
+    # Business Critical: has_iops_slider is False and iops cost == 0.0 even when IOPS meter is present
+    rec_bc = recommend_target(
+        TARGET_SQL_MI,
+        vcpus=8,
+        ram_gb=32,
+        disk_gb=200,
+        peak_iops=25000,
+        sql_mi_tier="Business Critical",
+        series_gen="Premium-series",
+        ha_override=False,
+    )
+    assert rec_bc["has_iops_slider"] is False
+    est_bc = ap.estimate_target_cost(TARGET_SQL_MI, rec_bc, prices, model="payg", ahb=True)
+    assert est_bc["iops"] == 0.0
+
+    # canadaeast: zone_redundant is False so HA downgrades to Locally Redundant
+    ce_cat = _fallback_catalog(TARGET_SQL_MI, region="canadaeast")
+    rec_ce = recommend_target(TARGET_SQL_MI, catalog=ce_cat, vcpus=8, ram_gb=32, disk_gb=200, is_production=True)
+    assert rec_ce["ha_enabled"] is False
+    assert "not supported" in rec_ce["reasoning"]["high_availability"]["justification"].lower()
+
+
+def test_portal_aligned_pg_storage_types_and_oracle_atp_min_storage():
+    # PostgreSQL: Burstable -> Premium SSD (v1) & no IOPS slider; GP -> Premium SSD v2 & IOPS slider
+    rec_b = recommend_target(TARGET_POSTGRESQL, vcpus=2, ram_gb=8, disk_gb=50, is_production=False)
+    assert rec_b["recommended_sku"]["tier"] == "Burstable"
+    assert rec_b["storage_type"] == "Premium SSD (v1)"
+    assert rec_b["has_iops_slider"] is False
+
+    rec_gp = recommend_target(TARGET_POSTGRESQL, vcpus=4, ram_gb=16, disk_gb=200, is_production=True)
+    assert rec_gp["recommended_sku"]["tier"] == "General Purpose"
+    assert rec_gp["storage_type"] == "Premium SSD v2"
+    assert rec_gp["has_iops_slider"] is True
+
+    # Oracle Database@Azure: ATP 20 GiB minimum storage, has_iops_slider is False, and 384-512 ECPUs stay on ADB-S
+    rec_atp_min = recommend_target(TARGET_ORACLE_PAAS, vcpus=2, ram_gb=4, disk_gb=10)
+    assert rec_atp_min["target_storage_gib"] == 20
+    assert rec_atp_min["has_iops_slider"] is False
+
+    rec_adb_large = recommend_target(TARGET_ORACLE_PAAS, vcpus=300, ram_gb=600, disk_gb=5000)
+    assert rec_adb_large["recommended_sku"]["sku"] == "ADB-S_384ECPU"
+    assert rec_adb_large["has_iops_slider"] is False

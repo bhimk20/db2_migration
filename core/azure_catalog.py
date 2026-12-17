@@ -27,9 +27,11 @@ TARGET_ORACLE_VM = "oracle_vm"
 CATALOG_CACHE_DIR = APP_DIR / "catalog"
 CATALOG_CACHE_TTL_S = 24 * 3600
 
+NON_AZ_REGIONS = {"canadaeast"}
+
 # ---------------- THIN FAMILY / RATIO SPECS (used when public pricing APIs omit hardware fields) ----------------
 
-_PG_VCORE_STEPS = (2, 4, 8, 16, 32, 48, 64, 96)
+_PG_VCORE_STEPS = (2, 4, 8, 16, 32, 48, 64, 96, 128, 192)
 _PG_BURSTABLE_SPECS: Dict[str, Tuple[int, float, int]] = {
     "b1ms": (1, 2.0, 640),
     "b2s": (2, 4.0, 1280),
@@ -52,36 +54,55 @@ _SQL_MI_FAMILIES: Dict[str, Dict[str, Any]] = {
     "Gen5": {
         "label": "Standard-series (Gen5)",
         "ram_per_vcore": 5.1,
-        "vcores": (4, 8, 12, 16, 24, 32, 40, 64, 80),
-        "max_storage_gp": 16384,
+        "vcores": (4, 8, 16, 24, 32, 40, 64, 80),
+        "max_storage_gp": 32768,
         "max_storage_bc": 4096,
-        "iops_per_vcore_bc": 2500,
+        "iops_per_vcore_bc": 4000,
     },
     "PremiumSeries": {
         "label": "Premium-series",
         "ram_per_vcore": 7.0,
-        "vcores": (4, 8, 12, 16, 24, 32, 40, 64, 80, 128),
-        "max_storage_gp": 16384,
+        "ram_max_per_vcore": 12.0,
+        "vcores": (4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 56, 64, 80, 96, 128),
+        "max_storage_gp": 32768,
         "max_storage_bc": 16384,
         "iops_per_vcore_bc": 4000,
     },
     "PremiumSeriesMemoryOptimized": {
         "label": "Premium-series Memory-optimized",
         "ram_per_vcore": 13.6,
-        "vcores": (4, 8, 12, 16, 24, 32, 40, 64),
-        "max_storage_gp": 16384,
+        "vcores": (4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 56, 64, 80, 96, 128),
+        "max_storage_gp": 32768,
         "max_storage_bc": 16384,
         "iops_per_vcore_bc": 4000,
     },
 }
+
+
+def _sql_mi_max_storage(fam_code: str, tier: str, vcores: int) -> int:
+    """Returns exact Azure Portal max storage (GiB) for SQL MI by hardware family, tier, and vCore count."""
+    if tier == "Business Critical":
+        if fam_code == "Gen5":
+            return 1024 if vcores <= 16 else 4096
+        return 2048 if vcores <= 8 else 16384
+    if vcores <= 4:
+        return 2048
+    if vcores <= 8:
+        return 8192
+    return 32768
+
 
 # Database-suitable Azure VM regex for Oracle on Azure VMs (includes constrained-core e.g. Standard_E16-4ds_v5)
 _ORACLE_VM_RE = re.compile(
     r"^Standard_(?P<series>[DE])(?P<total>\d+)(?:-(?P<active>\d+))?(?P<subfam>b?d?a?s)_v(?P<ver>[56])$"
 )
 
+# Exact Microsoft Learn uncached disk IOPS ceilings by total parent vCPUs
+_ORACLE_VM_IOPS_EBDSV5: Dict[int, int] = {4: 20000, 8: 40000, 16: 70000, 32: 140000, 64: 230000}
+_ORACLE_VM_IOPS_STANDARD_V5: Dict[int, int] = {4: 6400, 8: 12800, 16: 25600, 32: 51200, 64: 80000}
+
 # Autonomous Database Serverless ECPU steps (Oracle Database@Azure)
-_ORACLE_ADB_ECPU_STEPS = (2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256)
+_ORACLE_ADB_ECPU_STEPS = (2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512)
 _ORACLE_EXADATA_SHAPES = (
     # (sku, tier, family, min_ecpus, max_ecpus, ram_gib, max_storage_gib, max_iops)
     ("Exadata.X9M.Quarter", "Exadata Database Service", "Exadata X9M", 8, 252, 2780.0, 163840, 200000),
@@ -129,13 +150,14 @@ def clear_catalog_cache() -> int:
 
 # ---------------- ARM CAPABILITIES PARSERS ----------------
 
-def parse_arm_postgresql_capabilities(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+def parse_arm_postgresql_capabilities(payload: Dict[str, Any], region: str = "") -> List[Dict[str, Any]]:
     """Parses Microsoft.DBforPostgreSQL/locations/{region}/capabilities into normalized SKU entries."""
     skus: List[Dict[str, Any]] = []
     seen = set()
+    region_has_az = region.lower() not in NON_AZ_REGIONS if region else True
     values = payload.get("value") if isinstance(payload, dict) else []
     for cap in values or []:
-        zone_redundant_region = bool(cap.get("zoneRedundantHaSupported", True))
+        zone_redundant_region = bool(cap.get("zoneRedundantHaSupported", True)) and region_has_az
         editions = cap.get("supportedServerEditions") or cap.get("supportedFlexibleServerEditions") or []
         for ed in editions:
             raw_tier = ed.get("name", "")
@@ -171,7 +193,7 @@ def parse_arm_postgresql_capabilities(payload: Dict[str, Any]) -> List[Dict[str,
                     "ha_supported": ha_ok,
                     "zone_redundant": ha_ok and zone_redundant_region,
                     "source": "arm",
-                    "meta": {},
+                    "meta": {"storage_type": "Premium SSD" if tier == "Burstable" else "Premium SSD v2"},
                 })
     skus.sort(key=lambda x: (x["tier"], x["vcpus"], x["memory_gib"], x["sku"]))
     return skus
@@ -180,16 +202,17 @@ def parse_arm_postgresql_capabilities(payload: Dict[str, Any]) -> List[Dict[str,
 def _pg_family_label(sku: str, tier: str) -> str:
     if tier == "Burstable":
         return "B-Series"
-    m = re.match(r"^Standard_([DE])a?\d+d?s_v(\d+)$", sku)
+    m = re.match(r"^Standard_([DE])\d+(a?)d?s_v(\d+)$", sku)
     if m:
-        return f"{m.group(1)}-Series v{m.group(2)}"
+        return f"{m.group(1)}-Series v{m.group(3)}" + (" (AMD)" if m.group(2) else "")
     return tier
 
 
-def parse_arm_sql_mi_capabilities(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+def parse_arm_sql_mi_capabilities(payload: Dict[str, Any], region: str = "") -> List[Dict[str, Any]]:
     """Parses Microsoft.Sql/locations/{region}/capabilities for Managed Instance editions & families."""
     skus: List[Dict[str, Any]] = []
     seen = set()
+    region_has_az = region.lower() not in NON_AZ_REGIONS if region else True
     versions = payload.get("supportedManagedInstanceVersions") or []
     for ver in versions:
         for ed in ver.get("supportedEditions") or []:
@@ -208,7 +231,7 @@ def parse_arm_sql_mi_capabilities(payload: Dict[str, Any]) -> List[Dict[str, Any
                     else:
                         fam_code = "Gen5"
                     fam_spec = _SQL_MI_FAMILIES[fam_code]
-                zr = bool(fam.get("zoneRedundant", True))
+                zr = bool(fam.get("zoneRedundant", True)) and region_has_az
                 vcore_entries = fam.get("supportedVcoresValues") or []
                 for vc in vcore_entries:
                     vcores = int(vc.get("value") or 0)
@@ -219,8 +242,46 @@ def parse_arm_sql_mi_capabilities(payload: Dict[str, Any]) -> List[Dict[str, Any
                     if sku_name in seen:
                         continue
                     seen.add(sku_name)
-                    max_sto = fam_spec["max_storage_bc"] if tier == "Business Critical" else fam_spec["max_storage_gp"]
-                    max_iops = vcores * fam_spec["iops_per_vcore_bc"] if tier == "Business Critical" else min(20000, vcores * 800)
+                    # Extract exact ARM storage & IOPS limits from ManagedInstanceVcoresCapability when present
+                    arm_max_sto = None
+                    for sz in vc.get("supportedStorageSizes") or []:
+                        mx = (sz.get("maxSize") or {}) if isinstance(sz, dict) else {}
+                        val = mx.get("limit")
+                        unit = str(mx.get("unit") or "").lower()
+                        if val:
+                            gb = int(val) // 1024 if "megabyte" in unit or unit == "mb" else int(val)
+                            arm_max_sto = max(arm_max_sto or 0, gb)
+                    max_sto = arm_max_sto or _sql_mi_max_storage(fam_code, tier, vcores)
+
+                    arm_min_iops = None
+                    arm_max_iops = None
+                    s_iops = vc.get("supportedStorageIOps") or vc.get("supportedStorageIops")
+                    if isinstance(s_iops, dict):
+                        arm_min_iops = s_iops.get("minValue") or s_iops.get("min")
+                        arm_max_iops = s_iops.get("maxValue") or s_iops.get("max")
+                    elif isinstance(s_iops, list):
+                        for entry in s_iops:
+                            if isinstance(entry, dict):
+                                lo = entry.get("minValue") or entry.get("min")
+                                hi = entry.get("maxValue") or entry.get("max")
+                                if lo is not None:
+                                    arm_min_iops = min(arm_min_iops, int(lo)) if arm_min_iops is not None else int(lo)
+                                if hi is not None:
+                                    arm_max_iops = max(arm_max_iops or 0, int(hi))
+                    if arm_max_iops is None and vc.get("includedStorageIOps"):
+                        arm_max_iops = int(vc["includedStorageIOps"])
+
+                    fallback_max_iops = vcores * fam_spec["iops_per_vcore_bc"] if tier == "Business Critical" else min(80000, vcores * 1600)
+                    max_iops = int(arm_max_iops) if arm_max_iops else fallback_max_iops
+                    meta_obj: Dict[str, Any] = {
+                        "hardware_family": fam_code,
+                        "has_iops_slider": tier == "General Purpose",
+                        "flexible_memory": fam_code == "PremiumSeries",
+                    }
+                    if fam_code == "PremiumSeries":
+                        meta_obj["ram_max_gib"] = round(vcores * fam_spec["ram_max_per_vcore"], 1)
+                    if arm_min_iops is not None:
+                        meta_obj["min_iops"] = int(arm_min_iops)
                     skus.append({
                         "target": TARGET_SQL_MI,
                         "sku": sku_name,
@@ -233,7 +294,7 @@ def parse_arm_sql_mi_capabilities(payload: Dict[str, Any]) -> List[Dict[str, Any
                         "ha_supported": True,
                         "zone_redundant": zr,
                         "source": "arm",
-                        "meta": {"hardware_family": fam_code},
+                        "meta": meta_obj,
                     })
     skus.sort(key=lambda x: (x["tier"], x["vcpus"], x["memory_gib"], x["sku"]))
     return skus
@@ -334,10 +395,10 @@ def _fetch_arm_catalog(target: str, region: str, auth_state: Dict[str, Any]) -> 
         return []
     if target == TARGET_POSTGRESQL:
         url = f"{ARM_BASE_URL}/subscriptions/{sub_id}/providers/Microsoft.DBforPostgreSQL/locations/{region}/capabilities?api-version=2024-08-01"
-        return parse_arm_postgresql_capabilities(arm_get_json(url, token))
+        return parse_arm_postgresql_capabilities(arm_get_json(url, token), region=region)
     if target == TARGET_SQL_MI:
         url = f"{ARM_BASE_URL}/subscriptions/{sub_id}/providers/Microsoft.Sql/locations/{region}/capabilities?api-version=2025-01-01"
-        return parse_arm_sql_mi_capabilities(arm_get_json(url, token))
+        return parse_arm_sql_mi_capabilities(arm_get_json(url, token), region=region)
     if target == TARGET_ORACLE_VM:
         url = (
             f"{ARM_BASE_URL}/subscriptions/{sub_id}/providers/Microsoft.Compute/skus"
@@ -357,6 +418,7 @@ def _build_pg_from_retail(region: str) -> List[Dict[str, Any]]:
 
     parsed = parse_prices(fetch_prices(region))
     skus: List[Dict[str, Any]] = []
+    region_has_az = region.lower() not in NON_AZ_REGIONS
     # Burstable SKUs actually priced in this region
     for b_key in sorted(parsed.get("burstable", {})):
         spec = _PG_BURSTABLE_SPECS.get(b_key)
@@ -376,24 +438,27 @@ def _build_pg_from_retail(region: str) -> List[Dict[str, Any]]:
             "ha_supported": False,
             "zone_redundant": False,
             "source": "retail_api",
-            "meta": {},
+            "meta": {"storage_type": "Premium SSD"},
         })
-    # vCore families priced in this region (prefer v5 when present, also include v6/v4 if offered)
+    # vCore families priced in this region (v5/v6 Intel & AMD, both d and non-d series)
     compute_fams = parsed.get("compute", {})
     for fam_key in sorted(compute_fams):
-        m = re.match(r"^([DE])(a?)d?s?v(\d+)$", fam_key)
+        m = re.match(r"^([DE])(a?)(d?)s?v(\d+)$", fam_key)
         if not m:
             continue
-        series, amd, ver = m.group(1), m.group(2), int(m.group(3))
+        series, amd, disk, ver = m.group(1), m.group(2), m.group(3), int(m.group(4))
         if ver < 5:
             continue  # Skip legacy v3/v4 when v5+ exists
         tier = "Memory Optimized" if series == "E" else "General Purpose"
         ram_per_vcore = 8.0 if series == "E" else 4.0
         fam_label = f"{series}-Series v{ver}" + (" (AMD)" if amd else "")
         for vc in _PG_VCORE_STEPS:
-            if series == "E" and vc == 96 and ver == 5:
+            # Intel v6 scales up to 192 vCores; AMD (v5/v6) and Intel v5 cap at 96 (E v5 caps at 64)
+            if amd and vc > 96:
                 continue
-            sku_name = f"Standard_{series}{vc}{amd}ds_v{ver}"
+            if ver == 5 and (vc > 96 or (series == "E" and vc == 96)):
+                continue
+            sku_name = f"Standard_{series}{vc}{amd}{disk}s_v{ver}"
             skus.append({
                 "target": TARGET_POSTGRESQL,
                 "sku": sku_name,
@@ -404,9 +469,9 @@ def _build_pg_from_retail(region: str) -> List[Dict[str, Any]]:
                 "max_iops": _PG_VM_IOPS_KNOWN.get(sku_name),
                 "max_storage_gib": 65536,
                 "ha_supported": True,
-                "zone_redundant": True,
+                "zone_redundant": region_has_az,
                 "source": "retail_api",
-                "meta": {"price_family": fam_key},
+                "meta": {"price_family": fam_key, "storage_type": "Premium SSD v2"},
             })
     return skus
 
@@ -416,14 +481,22 @@ def _build_sql_mi_from_retail(region: str) -> List[Dict[str, Any]]:
 
     parsed = parse_sql_mi_prices(fetch_prices(region, service="SQL Managed Instance"))
     skus: List[Dict[str, Any]] = []
+    region_has_az = region.lower() not in NON_AZ_REGIONS
     for (tier, fam_code) in sorted(parsed.get("compute", {})):
         fam_spec = _SQL_MI_FAMILIES.get(fam_code)
         if not fam_spec:
             continue
         tier_code = "BC" if tier == "Business Critical" else "GP"
-        max_sto = fam_spec["max_storage_bc"] if tier == "Business Critical" else fam_spec["max_storage_gp"]
         for vc in fam_spec["vcores"]:
-            max_iops = vc * fam_spec["iops_per_vcore_bc"] if tier == "Business Critical" else min(20000, vc * 800)
+            max_iops = vc * fam_spec["iops_per_vcore_bc"] if tier == "Business Critical" else min(80000, vc * 1600)
+            max_sto = _sql_mi_max_storage(fam_code, tier, vc)
+            meta_obj: Dict[str, Any] = {
+                "hardware_family": fam_code,
+                "has_iops_slider": tier == "General Purpose",
+                "flexible_memory": fam_code == "PremiumSeries",
+            }
+            if fam_code == "PremiumSeries":
+                meta_obj["ram_max_gib"] = round(vc * fam_spec["ram_max_per_vcore"], 1)
             skus.append({
                 "target": TARGET_SQL_MI,
                 "sku": f"{tier_code}_{fam_code}_{vc}",
@@ -434,9 +507,9 @@ def _build_sql_mi_from_retail(region: str) -> List[Dict[str, Any]]:
                 "max_iops": max_iops,
                 "max_storage_gib": max_sto,
                 "ha_supported": True,
-                "zone_redundant": True,
+                "zone_redundant": region_has_az,
                 "source": "retail_api",
-                "meta": {"hardware_family": fam_code},
+                "meta": meta_obj,
             })
     return skus
 
@@ -458,9 +531,15 @@ def _build_oracle_vm_from_retail(region: str) -> List[Dict[str, Any]]:
         ram_per_total_vcore = 8.0 if series == "E" else 4.0
         mem_gib = round(total_vcpus * ram_per_total_vcore, 1)
         is_constrained = active_vcpus < total_vcpus
-        # Approximate uncached VM IOPS for v5 families (Ebdsv5 has ~2.5x higher IOPS per core)
-        base_iops = total_vcpus * (3200 if "b" in subfam else 1600)
-        max_iops = min(120000 if "b" in subfam else 80000, max(3200, base_iops))
+        # Exact Microsoft Learn uncached disk IOPS ceilings by parent VM vCPU count
+        if "b" in subfam:
+            max_iops = _ORACLE_VM_IOPS_EBDSV5.get(
+                total_vcpus, min(230000, max(20000, total_vcpus * 4000))
+            )
+        else:
+            max_iops = _ORACLE_VM_IOPS_STANDARD_V5.get(
+                total_vcpus, min(80000, max(3200, total_vcpus * 1600))
+            )
         tier = "Memory Optimized (Constrained)" if is_constrained else (
             "Memory Optimized" if series == "E" else "General Purpose"
         )
@@ -502,7 +581,7 @@ def _oracle_adb_skus(source: str) -> List[Dict[str, Any]]:
             "ha_supported": True,
             "zone_redundant": True,
             "source": source,
-            "meta": {"ecpus": ecpu, "deployment": "autonomous_serverless"},
+            "meta": {"ecpus": ecpu, "deployment": "autonomous_serverless", "has_iops_slider": False},
         })
     return skus
 
@@ -533,7 +612,8 @@ def _build_oracle_paas_from_public() -> List[Dict[str, Any]]:
 
 # ---------------- BUILT-IN OFFLINE FALLBACKS ----------------
 
-def _fallback_catalog(target: str) -> List[Dict[str, Any]]:
+def _fallback_catalog(target: str, region: str = "") -> List[Dict[str, Any]]:
+    region_has_az = region.lower() not in NON_AZ_REGIONS if region else True
     if target == TARGET_POSTGRESQL:
         from core.azure_recommender import SKU_CATALOG, VM_IOPS_CAP
         return [
@@ -547,9 +627,9 @@ def _fallback_catalog(target: str) -> List[Dict[str, Any]]:
                 "max_iops": VM_IOPS_CAP.get(s["sku"]),
                 "max_storage_gib": 65536,
                 "ha_supported": s["tier"] != "Burstable",
-                "zone_redundant": s["tier"] != "Burstable",
+                "zone_redundant": s["tier"] != "Burstable" and region_has_az,
                 "source": "fallback",
-                "meta": {},
+                "meta": {"storage_type": "Premium SSD" if s["tier"] == "Burstable" else "Premium SSD v2"},
             }
             for s in SKU_CATALOG
         ]
@@ -558,6 +638,13 @@ def _fallback_catalog(target: str) -> List[Dict[str, Any]]:
         for tier, tcode in (("General Purpose", "GP"), ("Business Critical", "BC")):
             for fam_code, fam in _SQL_MI_FAMILIES.items():
                 for vc in fam["vcores"]:
+                    meta_obj: Dict[str, Any] = {
+                        "hardware_family": fam_code,
+                        "has_iops_slider": tier == "General Purpose",
+                        "flexible_memory": fam_code == "PremiumSeries",
+                    }
+                    if fam_code == "PremiumSeries":
+                        meta_obj["ram_max_gib"] = round(vc * fam["ram_max_per_vcore"], 1)
                     out.append({
                         "target": TARGET_SQL_MI,
                         "sku": f"{tcode}_{fam_code}_{vc}",
@@ -565,12 +652,12 @@ def _fallback_catalog(target: str) -> List[Dict[str, Any]]:
                         "family": fam["label"],
                         "vcpus": vc,
                         "memory_gib": round(vc * fam["ram_per_vcore"], 1),
-                        "max_iops": vc * fam["iops_per_vcore_bc"] if tier == "Business Critical" else min(20000, vc * 800),
-                        "max_storage_gib": fam["max_storage_bc"] if tier == "Business Critical" else fam["max_storage_gp"],
+                        "max_iops": vc * fam["iops_per_vcore_bc"] if tier == "Business Critical" else min(80000, vc * 1600),
+                        "max_storage_gib": _sql_mi_max_storage(fam_code, tier, vc),
                         "ha_supported": True,
-                        "zone_redundant": True,
+                        "zone_redundant": region_has_az,
                         "source": "fallback",
-                        "meta": {"hardware_family": fam_code},
+                        "meta": meta_obj,
                     })
         return out
     if target == TARGET_ORACLE_VM:
@@ -583,11 +670,15 @@ def _fallback_catalog(target: str) -> List[Dict[str, Any]]:
             ("Standard_E16-4ds_v5", "Memory Optimized (Constrained)", "Eds_v5", 4, 16, 128.0, 25600),
             ("Standard_E16-8ds_v5", "Memory Optimized (Constrained)", "Eds_v5", 8, 16, 128.0, 25600),
             ("Standard_E16ds_v5", "Memory Optimized", "Eds_v5", 16, 16, 128.0, 25600),
-            ("Standard_E32-8bds_v5", "Memory Optimized (Constrained)", "Ebds_v5", 8, 32, 256.0, 80000),
-            ("Standard_E32-16bds_v5", "Memory Optimized (Constrained)", "Ebds_v5", 16, 32, 256.0, 80000),
-            ("Standard_E32bds_v5", "Memory Optimized", "Ebds_v5", 32, 32, 256.0, 80000),
-            ("Standard_E64-16bds_v5", "Memory Optimized (Constrained)", "Ebds_v5", 16, 64, 512.0, 120000),
-            ("Standard_E64bds_v5", "Memory Optimized", "Ebds_v5", 64, 64, 512.0, 120000),
+            ("Standard_E32-8bds_v5", "Memory Optimized (Constrained)", "Ebds_v5", 8, 32, 256.0, 140000),
+            ("Standard_E32-16bds_v5", "Memory Optimized (Constrained)", "Ebds_v5", 16, 32, 256.0, 140000),
+            ("Standard_E32bds_v5", "Memory Optimized", "Ebds_v5", 32, 32, 256.0, 140000),
+            ("Standard_E64-16bds_v5", "Memory Optimized (Constrained)", "Ebds_v5", 16, 64, 512.0, 230000),
+            ("Standard_E64bds_v5", "Memory Optimized", "Ebds_v5", 64, 64, 512.0, 230000),
+            ("Standard_M8ms", "Memory Optimized", "M-series", 8, 8, 218.75, 5000),
+            ("Standard_M16ms", "Memory Optimized", "M-series", 16, 16, 437.5, 10000),
+            ("Standard_M32ls", "Memory Optimized", "M-series", 32, 32, 512.0, 20000),
+            ("Standard_M64ms", "Memory Optimized", "M-series", 64, 64, 1750.0, 40000),
         ]
         return [
             {
@@ -675,8 +766,10 @@ def infer_processor_name(item: Dict[str, Any], cpu_arch: str, series_gen: str) -
     sku = str(item.get("sku", ""))
     if target == TARGET_SQL_MI:
         if series_gen == "Gen5":
-            return "Intel Xeon (Standard-series Gen5)"
-        return "Intel Xeon Ice Lake / Emerald Rapids"
+            return "Intel Broadwell (Standard-series Gen5)"
+        if series_gen == "Premium-series":
+            return "Intel Ice Lake (Premium-series · 7–12 GB/vCore)"
+        return "Intel Ice Lake (Premium-series Memory-optimized)"
     if target == TARGET_ORACLE_PAAS:
         if series_gen == "Autonomous Serverless":
             return "Managed Exadata (ECPU)"
@@ -700,21 +793,18 @@ def infer_processor_name(item: Dict[str, Any], cpu_arch: str, series_gen: str) -
 
 
 def enrich_catalog_cpu_meta(skus: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Ensures every SKU entry has `cpu_arch`, `series_gen`, and `processor` populated."""
+    """Ensures every SKU entry has fresh `cpu_arch`, `series_gen`, and `processor` metadata."""
     out: List[Dict[str, Any]] = []
     for s in skus:
-        if s.get("cpu_arch") and s.get("series_gen") and s.get("processor"):
-            out.append(s)
-        else:
-            arch = s.get("cpu_arch")
-            gen = s.get("series_gen")
-            if not arch or not gen:
-                arch, gen = infer_cpu_meta(s)
-            copy = dict(s)
-            copy["cpu_arch"] = arch
-            copy["series_gen"] = gen
-            copy["processor"] = s.get("processor") or infer_processor_name(copy, arch, gen)
-            out.append(copy)
+        arch = s.get("cpu_arch")
+        gen = s.get("series_gen")
+        if not arch or not gen:
+            arch, gen = infer_cpu_meta(s)
+        copy = dict(s)
+        copy["cpu_arch"] = arch
+        copy["series_gen"] = gen
+        copy["processor"] = infer_processor_name(copy, arch, gen)
+        out.append(copy)
     return out
 
 
@@ -824,4 +914,4 @@ def load_catalog(
             return enrich_catalog_cpu_meta(stale), "retail_api"
 
     # 3. Built-in offline fallback
-    return enrich_catalog_cpu_meta(_fallback_catalog(target)), "fallback"
+    return enrich_catalog_cpu_meta(_fallback_catalog(target, region=region)), "fallback"
