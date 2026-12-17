@@ -78,9 +78,11 @@ def _post_form(url: str, data: Dict[str, str], timeout: int = 20) -> Dict[str, A
         try:
             body = exc.read().decode("utf-8", errors="replace")
             payload = json.loads(body)
-            err = payload.get("error", f"HTTP {exc.code}")
-            desc = payload.get("error_description") or body
-            raise AzureAuthError(f"{err}: {desc}") from exc
+            if isinstance(payload, dict):
+                err = payload.get("error", f"HTTP {exc.code}")
+                desc = payload.get("error_description") or body
+                raise AzureAuthError(f"{err}: {desc}") from exc
+            raise AzureAuthError(f"HTTP {exc.code}: {payload or body or exc.reason}") from exc
         except (ValueError, json.JSONDecodeError):
             raise AzureAuthError(f"HTTP {exc.code}: {body or exc.reason}") from exc
     except OSError as exc:
@@ -105,7 +107,14 @@ def arm_get_json(url: str, token: str, timeout: int = 25) -> Dict[str, Any]:
         try:
             body = exc.read().decode("utf-8", errors="replace")
             payload = json.loads(body)
-            msg = (payload.get("error") or {}).get("message") or body
+            if isinstance(payload, dict):
+                err_obj = payload.get("error")
+                if isinstance(err_obj, dict):
+                    msg = err_obj.get("message") or body
+                else:
+                    msg = payload.get("error_description") or payload.get("message") or err_obj or body
+            else:
+                msg = str(payload) if payload else (body or str(exc.reason))
         except (ValueError, json.JSONDecodeError):
             msg = body or str(exc.reason)
         raise AzureAuthError(f"ARM API HTTP {exc.code}: {msg}") from exc
