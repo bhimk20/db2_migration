@@ -1,11 +1,13 @@
 """App sizing page: two-step breadcrumb workflow (Collect details -> Recommendation)."""
 
+import datetime
 import re
 
 import pandas as pd
 import streamlit as st
 
 from app_pages.azure_auth_ui import render_azure_signin_banner
+from app_pages.configurator_ui import render_compute_storage_configurator
 from app_pages.dataset_ui import dataset_manager_panel
 from app_pages.db2_connection import page_header
 from app_pages.pricing_ui import (
@@ -28,6 +30,7 @@ from core.azure_catalog import (
     TARGET_ORACLE_PAAS,
     TARGET_ORACLE_VM,
     TARGET_POSTGRESQL,
+    TARGET_SQL_DB,
     TARGET_SQL_MI,
     available_cpu_options,
 )
@@ -35,20 +38,28 @@ from core.azure_recommender import (
     extract_domain_from_fqdn,
     generate_azure_markdown_report,
 )
+from core.html_report import generate_assessment_html_report
 from core.target_recommender import TARGETS, recommend_cpu_profile, recommend_target, recommend_target_options
 from core.wizard_ui import breadcrumb
 
 WIZ_STEPS = ["Collect details", "Recommendation"]
+SQL_DB_TIERS = ["General Purpose", "Hyperscale", "Business Critical"]
 SQL_MI_TIERS = ["General Purpose", "Business Critical"]
 SQL_MI_LICENSE_MODES = ["Pay-as-you-go", "Azure Hybrid Benefit", "Hybrid failover rights"]
 # Widget keys (prefixes) that must survive while their step is not on screen
 WIZ_KEEP = (
     "sizing_app_pick",
     "cfg_target_",
+    "cfg_sqldb_tier_",
     "cfg_sqlmi_tier_",
     "cfg_sqlmi_lic_",
     "cfg_ahb_",
     "cfg_byol_",
+    "cfg_vc_",
+    "cfg_mem_",
+    "cfg_sto_",
+    "cfg_iops_",
+    "cfg_bkp_",
     "cfg_env_",
     "cfg_ha_",
     "cfg_domain_",
@@ -315,6 +326,11 @@ if filtered_servers_df.empty:
 
 chosen_target = ss.get(target_key, TARGET_POSTGRESQL)
 target_meta = TARGETS[chosen_target]
+sqldb_tier_key = f"cfg_sqldb_tier_{k}"
+ss.setdefault(sqldb_tier_key, "General Purpose")
+sqldb_tier = ss.get(sqldb_tier_key, "General Purpose")
+if sqldb_tier not in SQL_DB_TIERS:
+    sqldb_tier = "General Purpose"
 sqlmi_tier = ss.get(sqlmi_tier_key, "General Purpose")
 if sqlmi_tier not in SQL_MI_TIERS:
     sqlmi_tier = "General Purpose"
@@ -341,17 +357,51 @@ adv_args = dict(
     growth_gb_per_month=growth,
     peak_iops=peak_iops,
     client_connections=client_conns,
+    sql_db_tier=sqldb_tier,
     sql_mi_tier=sqlmi_tier,
     ahb=use_ahb,
     sql_license_mode=sql_license_mode,
     oracle_byol=use_byol,
 )
 
-# Scope summary bar
-with st.container(border=True):
+# Step 2 visual hierarchy accents (targeted exclusively via .st-key-<key>, light/dark safe)
+st.html(
+    """
+    <style>
+      .st-key-scope_banner {
+        background: rgba(0, 120, 212, 0.07);
+        border-left: 4px solid #0078D4 !important;
+      }
+      .st-key-compare_section,
+      .st-key-deepdive_section {
+        box-shadow: 0 1px 4px rgba(15, 23, 42, 0.05);
+      }
+      .st-key-cmp_card_selected {
+        background: rgba(0, 120, 212, 0.07) !important;
+        border: 2px solid #0078D4 !important;
+        box-shadow: 0 2px 8px rgba(0, 120, 212, 0.12);
+      }
+      .st-key-proc_rec_card {
+        background: rgba(0, 120, 212, 0.05);
+        border-left: 3px solid #0078D4 !important;
+      }
+      .st-key-cost_summary_card {
+        border-top: 4px solid #0078D4 !important;
+        box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+      }
+      .st-key-cost_total_box {
+        background: rgba(0, 120, 212, 0.08);
+        border-color: rgba(0, 120, 212, 0.35) !important;
+      }
+    </style>
+    """
+)
+
+# Zone 1: Scope summary banner
+with st.container(border=True, key="scope_banner"):
     with st.container(horizontal=True, vertical_alignment="center"):
         with st.container(width="stretch"):
-            st.markdown(f"**{selected_app_num}: {app_name}**")
+            st.markdown(f"#### :blue[:material/apps:] {selected_app_num}: {app_name}")
             scope_caption = st.empty()
         if st.button("Back to details", icon=":material/arrow_back:", key="wiz_prev_top", width="content"):
             ss["wiz_step"] = 1
@@ -360,39 +410,54 @@ with st.container(border=True):
 # Sizing rollup & recommendation
 filt_vcpus = float(filtered_servers_df["vCPUs"].sum())
 filt_ram = float(filtered_servers_df["RAM (GB)"].sum())
-filt_disk = float(filtered_servers_df["Allocated Disk (GB)"].sum())
-if filt_disk <= 0:
-    filt_disk = float(filtered_servers_df["In-Use Disk (GB)"].sum())
+filt_alloc_disk = float(filtered_servers_df["Allocated Disk (GB)"].sum())
+filt_inuse_disk = float(filtered_servers_df["In-Use Disk (GB)"].sum())
+filt_disk = filt_alloc_disk if filt_alloc_disk > 0 else filt_inuse_disk
 source_cpu_profile = summarize_source_cpu_profile(filtered_servers_df)
 
-# ---------------- ALL-SERVICES COMPARISON CARD ----------------
-with st.container(border=True):
-    cmp_h, cmp_ha = st.columns([3, 3], vertical_alignment="center")
-    with cmp_h:
-        st.markdown("#### Compare Azure database services")
-        st.caption("Recommendations for every supported Azure database service. Compare options below and select one to customize or export.")
-    with cmp_ha:
-        with st.container(horizontal=True, horizontal_alignment="right"):
-            is_prod_workload = st.toggle(
-                "Production workload",
-                key=env_key,
-                help="Controls production vs. dev/test compute tiers (e.g. General Purpose vs. Burstable on PostgreSQL).",
-            )
-            ha_enabled = st.toggle(
-                "Zone-redundant HA",
-                key=ha_key,
-                help="Switch off to size as single-zone / locally redundant without zone-redundant standby charges.",
-            )
+# Source hardware accordion for easy side-by-side comparison against Azure targets
+src_platform = source_cpu_profile.get("detected_platform") or "x86 / Virtualized"
+with st.expander(
+    f"Source hardware summary — {len(filtered_servers_df)} server(s) · {int(round(filt_vcpus))} vCPUs · "
+    f"{filt_ram:,.0f} GB RAM · {filt_disk:,.0f} GB disk",
+    icon=":material/dns:",
+    expanded=False,
+):
+    sh1, sh2, sh3, sh4, sh5 = st.columns(5)
+    sh1.metric("Source servers", f"{len(filtered_servers_df)} / {len(domain_df)}")
+    sh2.metric("Source vCPUs", f"{int(round(filt_vcpus)):,}")
+    sh3.metric("Source RAM", f"{filt_ram:,.1f} GB")
+    sh4.metric("Source disk", f"{filt_disk:,.1f} GB", f"In-use: {filt_inuse_disk:,.0f} GB" if filt_inuse_disk > 0 else None, delta_color="off", delta_arrow="off")
+    sh5.metric("Platform / engine", src_platform, source_engine, delta_color="off", delta_arrow="off")
+    src_cols = [c for c in ["Server FQDN", "Environment", "OS", "vCPUs", "RAM (GB)", "Allocated Disk (GB)", "In-Use Disk (GB)", "Hardware Source"] if c in filtered_servers_df.columns]
+    st.dataframe(
+        filtered_servers_df[src_cols],
+        hide_index=True,
+        width="stretch",
+        alt="Selected source servers hardware specifications",
+    )
 
-    ha_option = "Zone-Redundant HA (Dual-Zone Standby)" if ha_enabled else "Standalone (Single Zone)"
+# Zone 3: Compare Azure database services
+is_prod_workload = bool(ss.get(env_key, auto_prod))
+ha_enabled = bool(ss.get(ha_key, is_prod_workload))
+ha_option = "Zone-Redundant HA (Dual-Zone Standby)" if ha_enabled else "Standalone (Single Zone)"
+
+with st.container(border=True, key="compare_section"):
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.badge("1 · Compare targets", icon=":material/compare:", color="blue")
+        st.markdown("#### Compare Azure database services")
+    st.caption("Live CAD recommendations for every supported Azure database service. Select a target below to configure and export.")
     region_, model_ = pricing_controls("app_sizing")
 
     all_catalogs = {}
+    all_targets_recs = {}
+    all_catalog_labels = {}
     all_targets_summary = []
     cmp_cols = st.columns(len(TARGETS))
     for col, (tid, tmeta) in zip(cmp_cols, TARGETS.items()):
         t_cat, t_src = get_regional_catalog(tid, region_)
         all_catalogs[tid] = (t_cat, t_src)
+        all_catalog_labels[tid] = catalog_source_badge(t_src)[0]
         t_arch = ss.get(f"cfg_cpu_arch_{k}_{tid}", "Auto")
         t_gen = ss.get(f"cfg_series_gen_{k}_{tid}", "Auto")
         t_rec = recommend_target(
@@ -409,6 +474,7 @@ with st.container(border=True):
             ha_override=ha_enabled,
             **adv_args,
         )
+        all_targets_recs[tid] = t_rec
         t_sku = t_rec["recommended_sku"]
         t_cost = cost_for(
             t_rec,
@@ -438,11 +504,16 @@ with st.container(border=True):
         })
 
         is_selected = tid == chosen_target
-        with col, st.container(border=True, height="stretch"):
+        tier_badge_color = (
+            "violet" if any(x in t_sku["tier"] for x in ("Memory", "Critical", "Hyperscale"))
+            else ("orange" if "Autonomous" in t_sku["tier"] else ("gray" if "Burstable" in t_sku["tier"] else "blue"))
+        )
+        card_key = "cmp_card_selected" if is_selected else f"cmp_card_{tid}"
+        with col, st.container(border=True, height="stretch", key=card_key):
             with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute"):
                 st.markdown(f"**{tmeta['icon']} {tmeta['label']}**")
                 if is_selected:
-                    st.badge("Selected", color="green")
+                    st.badge("Selected", icon=":material/check:", color="blue")
             st.metric(
                 "Est. monthly (CAD)",
                 f"~{money(t_cost['monthly'])}" if t_cost else "Unavailable",
@@ -451,8 +522,8 @@ with st.container(border=True):
                 delta_arrow="off",
             )
             st.markdown(f":material/dns: **`{t_sku['sku']}`**")
+            st.badge(t_sku["tier"], color=tier_badge_color)
             st.caption(
-                f"{t_sku['tier']}\n\n"
                 f"**{t_sku['vcpus']}** {tmeta['vcpu_unit']} · **{t_alloc_ram:.0f} GiB** RAM · **{t_rec['target_storage_gib']:,} GiB**"
             )
             if st.button(
@@ -471,89 +542,129 @@ scope_caption.caption(
     f"Domain: `{chosen_domain}` · **{len(filtered_servers_df)}** of {len(domain_df)} server(s) selected"
 )
 
-# ---------------- SELECTED TARGET DEEP-DIVE ----------------
-with st.container(border=True):
+# Zone 4: Configure & estimate workspace
+with st.container(border=True, key="deepdive_section"):
     head, actions = st.columns([4, 2], vertical_alignment="center")
     with actions:
         dl_slot = st.empty()
 
-    # Target-specific controls for the selected service
-    if chosen_target == TARGET_SQL_MI:
-        c_t1, c_t2 = st.columns([2, 3], vertical_alignment="bottom")
-        c_t1.segmented_control(
-            "SQL MI service tier",
-            options=SQL_MI_TIERS,
-            key=sqlmi_tier_key,
-            required=True,
-            help="General Purpose (Next-gen) uses remote storage with an IOPS slider; Business Critical uses local NVMe SSD (4,000 IOPS/vCore included).",
-        )
-        c_t2.segmented_control(
-            "SQL Server license",
-            options=SQL_MI_LICENSE_MODES,
-            key=sqlmi_lic_key,
-            required=True,
-            help="Pay-as-you-go includes SQL Server licensing; Azure Hybrid Benefit and Hybrid failover rights exclude the SQL Server license cost.",
-        )
-        sqlmi_tier = ss.get(sqlmi_tier_key, "General Purpose")
-        sql_license_mode = ss.get(sqlmi_lic_key, "Pay-as-you-go")
-        use_ahb = sql_license_mode != "Pay-as-you-go"
-        ss[ahb_key] = use_ahb
-        adv_args["sql_mi_tier"] = sqlmi_tier
-        adv_args["ahb"] = use_ahb
-        adv_args["sql_license_mode"] = sql_license_mode
-    elif chosen_target == TARGET_ORACLE_PAAS:
-        st.toggle(
-            "Bring Your Own License (BYOL)",
-            key=byol_key,
-            help="Apply Oracle BYOL ECPU pricing instead of License Included.",
-        )
-        use_byol = bool(ss.get(byol_key, False))
-        adv_args["oracle_byol"] = use_byol
-    elif chosen_target == TARGET_ORACLE_VM:
-        st.caption("Prefers constrained-core Azure VMs (e.g. `E16-4ds_v5`, `E32-8bds_v5`) to keep RAM/IOPS high while minimizing Oracle processor license count.")
+    left_cfg_col, right_cost_col = st.columns([1.85, 1.15], gap="large", vertical_alignment="top")
 
     catalog, cat_source = all_catalogs[chosen_target]
     cat_label, cat_color, cat_icon = catalog_source_badge(cat_source)
-    auto_cpu = recommend_cpu_profile(
-        target=chosen_target,
-        catalog=catalog,
-        vcpus=filt_vcpus,
-        ram_gb=filt_ram,
-        disk_gb=filt_disk,
-        is_production=is_prod_workload,
-        peak_cpu_pct=peak_cpu,
-        working_set_gb=working_set,
-        growth_gb_per_month=growth,
-        peak_iops=peak_iops,
-        sql_mi_tier=sqlmi_tier,
-        source_cpu_profile=source_cpu_profile,
-    )
 
-    avail_archs, avail_gens = available_cpu_options(catalog)
-    arch_opts = ["Auto"] + avail_archs
-    gen_opts = ["Auto"] + avail_gens
-    arch_key = f"cfg_cpu_arch_{k}_{chosen_target}"
-    gen_key = f"cfg_series_gen_{k}_{chosen_target}"
-    if ss.get(arch_key) not in arch_opts:
-        ss[arch_key] = "Auto"
-    if ss.get(gen_key) not in gen_opts:
-        ss[gen_key] = "Auto"
+    with left_cfg_col:
+        # Workload & availability toggles + target-specific tier/license + CPU/series all on the left
+        with st.container(border=True, key="cfg_workload_card"):
+            st.markdown("##### :blue[:material/settings:] Workload, tier & hardware")
+            with st.container(horizontal=True, vertical_alignment="center"):
+                is_prod_workload = st.toggle(
+                    "Production workload",
+                    key=env_key,
+                    help="Controls production vs. dev/test compute tiers (e.g. General Purpose vs. Burstable on PostgreSQL).",
+                )
+                ha_enabled = st.toggle(
+                    "Zone-redundant HA",
+                    key=ha_key,
+                    help="Switch off to size as single-zone / locally redundant without zone-redundant standby charges.",
+                )
+            ha_option = "Zone-Redundant HA (Dual-Zone Standby)" if ha_enabled else "Standalone (Single Zone)"
 
-    c_arch, c_gen = st.columns(2)
-    cpu_arch = c_arch.selectbox(
-        "CPU architecture",
-        options=arch_opts,
-        format_func=lambda v: f"Auto (Recommended: {auto_cpu['recommended_arch']})" if v == "Auto" else v,
-        key=arch_key,
-        help="Auto recommends the best CPU architecture for this workload and region; pick another option to override.",
-    )
-    series_gen = c_gen.selectbox(
-        "Series / generation",
-        options=gen_opts,
-        format_func=lambda v: f"Auto (Recommended: {auto_cpu['recommended_series']})" if v == "Auto" else v,
-        key=gen_key,
-        help="Auto recommends the best hardware series/generation for this workload and region; pick another option to override.",
-    )
+            if chosen_target == TARGET_SQL_DB:
+                st.segmented_control(
+                    "SQL Database service tier",
+                    options=SQL_DB_TIERS,
+                    key=sqldb_tier_key,
+                    required=True,
+                    help="General Purpose (up to 4 TB), Hyperscale (up to 100 TB, fast scaling), or Business Critical (low-latency local SSD).",
+                )
+                st.segmented_control(
+                    "SQL Server license",
+                    options=SQL_MI_LICENSE_MODES,
+                    key=sqlmi_lic_key,
+                    required=True,
+                    help="Pay-as-you-go includes SQL Server licensing; Azure Hybrid Benefit and Hybrid failover rights exclude the SQL Server license cost.",
+                )
+                sqldb_tier = ss.get(sqldb_tier_key, "General Purpose")
+                sql_license_mode = ss.get(sqlmi_lic_key, "Pay-as-you-go")
+                use_ahb = sql_license_mode != "Pay-as-you-go"
+                ss[ahb_key] = use_ahb
+                adv_args["sql_db_tier"] = sqldb_tier
+                adv_args["ahb"] = use_ahb
+                adv_args["sql_license_mode"] = sql_license_mode
+            elif chosen_target == TARGET_SQL_MI:
+                st.segmented_control(
+                    "SQL MI service tier",
+                    options=SQL_MI_TIERS,
+                    key=sqlmi_tier_key,
+                    required=True,
+                    help="General Purpose (Next-gen) uses remote storage with an IOPS slider; Business Critical uses local NVMe SSD (4,000 IOPS/vCore included).",
+                )
+                st.segmented_control(
+                    "SQL Server license",
+                    options=SQL_MI_LICENSE_MODES,
+                    key=sqlmi_lic_key,
+                    required=True,
+                    help="Pay-as-you-go includes SQL Server licensing; Azure Hybrid Benefit and Hybrid failover rights exclude the SQL Server license cost.",
+                )
+                sqlmi_tier = ss.get(sqlmi_tier_key, "General Purpose")
+                sql_license_mode = ss.get(sqlmi_lic_key, "Pay-as-you-go")
+                use_ahb = sql_license_mode != "Pay-as-you-go"
+                ss[ahb_key] = use_ahb
+                adv_args["sql_mi_tier"] = sqlmi_tier
+                adv_args["ahb"] = use_ahb
+                adv_args["sql_license_mode"] = sql_license_mode
+            elif chosen_target == TARGET_ORACLE_PAAS:
+                st.toggle(
+                    "Bring Your Own License (BYOL)",
+                    key=byol_key,
+                    help="Apply Oracle BYOL ECPU pricing instead of License Included.",
+                )
+                use_byol = bool(ss.get(byol_key, False))
+                adv_args["oracle_byol"] = use_byol
+            elif chosen_target == TARGET_ORACLE_VM:
+                st.caption("Prefers constrained-core Azure VMs (e.g. `E16-4ds_v5`, `E32-8bds_v5`) to keep RAM/IOPS high while minimizing Oracle processor license count.")
+
+            auto_cpu = recommend_cpu_profile(
+                target=chosen_target,
+                catalog=catalog,
+                vcpus=filt_vcpus,
+                ram_gb=filt_ram,
+                disk_gb=filt_disk,
+                is_production=is_prod_workload,
+                peak_cpu_pct=peak_cpu,
+                working_set_gb=working_set,
+                growth_gb_per_month=growth,
+                peak_iops=peak_iops,
+                sql_mi_tier=sqlmi_tier,
+                source_cpu_profile=source_cpu_profile,
+            )
+
+            avail_archs, avail_gens = available_cpu_options(catalog)
+            arch_opts = ["Auto"] + avail_archs
+            gen_opts = ["Auto"] + avail_gens
+            arch_key = f"cfg_cpu_arch_{k}_{chosen_target}"
+            gen_key = f"cfg_series_gen_{k}_{chosen_target}"
+            if ss.get(arch_key) not in arch_opts:
+                ss[arch_key] = "Auto"
+            if ss.get(gen_key) not in gen_opts:
+                ss[gen_key] = "Auto"
+
+            c_arch, c_gen = st.columns(2)
+            cpu_arch = c_arch.selectbox(
+                "CPU architecture",
+                options=arch_opts,
+                format_func=lambda v: f"Auto (Recommended: {auto_cpu['recommended_arch']})" if v == "Auto" else v,
+                key=arch_key,
+                help="Auto recommends the best CPU architecture for this workload and region; pick another option to override.",
+            )
+            series_gen = c_gen.selectbox(
+                "Series / generation",
+                options=gen_opts,
+                format_func=lambda v: f"Auto (Recommended: {auto_cpu['recommended_series']})" if v == "Auto" else v,
+                key=gen_key,
+                help="Auto recommends the best hardware series/generation for this workload and region; pick another option to override.",
+            )
 
     options = recommend_target_options(
         chosen_target,
@@ -569,7 +680,7 @@ with st.container(border=True):
         ha_override=ha_enabled,
         **adv_args,
     )
-    azure_rec = options["balanced"]["rec"]
+    recommended_balanced = options["balanced"]["rec"]
     baseline_rec = recommend_target(
         chosen_target,
         catalog=catalog,
@@ -582,53 +693,40 @@ with st.container(border=True):
         source_engine=source_engine,
         is_production=is_prod_workload,
         ha_override=ha_enabled,
+        sql_db_tier=sqldb_tier,
         sql_mi_tier=sqlmi_tier,
         ahb=use_ahb,
         sql_license_mode=sql_license_mode,
         oracle_byol=use_byol,
     )
 
-    sku_meta = azure_rec["recommended_sku"]
-    why = azure_rec["reasoning"]
-    ha_mode_label = (why.get("high_availability") or {}).get("mode") or (
-        "Zone-Redundant HA" if azure_rec["ha_enabled"] else "Standalone"
-    )
+    if recommended_balanced.get("cpu_pref_note"):
+        with left_cfg_col:
+            st.info(recommended_balanced["cpu_pref_note"], icon=":material/info:")
 
-    with head:
-        st.markdown(f"#### {target_meta['label']}: `{sku_meta['sku']}`")
-        with st.container(horizontal=True, vertical_alignment="center"):
-            badge_color = "violet" if "Memory" in sku_meta["tier"] or "Critical" in sku_meta["tier"] else "blue"
-            st.badge(sku_meta["tier"], color=badge_color)
-            st.badge(
-                ha_mode_label,
-                icon=":material/shield:" if azure_rec["ha_enabled"] else ":material/dns:",
-                color="green" if azure_rec["ha_enabled"] else "gray",
-            )
-            st.badge(cat_label, icon=cat_icon, color=cat_color)
-            arch_txt = f" · CPU: `{sku_meta['cpu_arch']}`" if sku_meta.get("cpu_arch") else ""
-            gen_txt = f" · Series: `{sku_meta['series_gen']}`" if sku_meta.get("series_gen") else ""
-            st.caption(f"Family: `{sku_meta['family']}`{arch_txt}{gen_txt}")
-
-    if azure_rec.get("cpu_pref_note"):
-        st.info(azure_rec["cpu_pref_note"], icon=":material/info:")
-
-    shown_options = options if peak_cpu else {"balanced": options["balanced"]}
-    _, cost = render_recommendation_cards(
-        shown_options,
-        region_,
-        model_,
-        target=chosen_target,
-        ahb=use_ahb,
-        oracle_byol=use_byol,
+    azure_rec, cost, is_customized = render_compute_storage_configurator(
+        target_id=chosen_target,
+        target_meta=target_meta,
+        catalog=catalog,
+        recommended_rec=recommended_balanced,
+        region=region_,
+        model=model_,
+        ha_enabled=ha_enabled,
+        key_prefix=k,
+        cpu_arch=cpu_arch,
+        series_gen=series_gen,
         sql_license_mode=sql_license_mode,
+        use_ahb=use_ahb,
+        use_byol=use_byol,
+        left_col=left_cfg_col,
+        right_col=right_cost_col,
     )
-    cost_info = {"monthly": cost["monthly"], "region": region_, "model": model_} if cost else None
 
     cpu_rec = azure_rec.get("cpu_recommendation")
     if cpu_rec:
-        with st.container(border=True):
+        with left_cfg_col, st.container(border=True, key="proc_rec_card"):
             with st.container(horizontal=True, vertical_alignment="center"):
-                st.markdown(":material/memory: **Processor & core recommendation**")
+                st.markdown(":blue[:material/memory:] **Processor & core recommendation**")
                 st.badge(f"{cpu_rec['selected_arch']} · {cpu_rec['selected_series']}", color="blue")
                 if cpu_rec.get("overridden"):
                     st.badge(
@@ -640,7 +738,115 @@ with st.container(border=True):
             if cpu_rec.get("source_note"):
                 st.caption(f":material/info: {cpu_rec['source_note']}")
 
+    sku_meta = azure_rec["recommended_sku"]
+    why = azure_rec["reasoning"]
+    ha_mode_label = (why.get("high_availability") or {}).get("mode") or (
+        "Zone-Redundant HA" if azure_rec["ha_enabled"] else "Standalone"
+    )
+
+    with head:
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.badge("2 · Configure & estimate", icon=":material/tune:", color="blue")
+            st.markdown(f"#### {target_meta['label']}: `{sku_meta['sku']}`")
+        with st.container(horizontal=True, vertical_alignment="center"):
+            badge_color = "violet" if "Memory" in sku_meta["tier"] or "Critical" in sku_meta["tier"] else "blue"
+            st.badge(sku_meta["tier"], color=badge_color)
+            st.badge(
+                ha_mode_label,
+                icon=":material/shield:" if azure_rec["ha_enabled"] else ":material/dns:",
+                color="green" if azure_rec["ha_enabled"] else "gray",
+            )
+            st.badge(cat_label, icon=cat_icon, color=cat_color)
+            if is_customized:
+                st.badge("Customized", color="orange")
+            arch_txt = f" · CPU: `{sku_meta['cpu_arch']}`" if sku_meta.get("cpu_arch") else ""
+            gen_txt = f" · Series: `{sku_meta['series_gen']}`" if sku_meta.get("series_gen") else ""
+            st.caption(f"Family: `{sku_meta['family']}`{arch_txt}{gen_txt}")
+
+    shown_options = options if peak_cpu else {"balanced": {"target_cpu_utilization": options["balanced"]["target_cpu_utilization"], "rec": azure_rec}}
+    if peak_cpu:
+        with st.expander("Compare headroom options (Conservative / Balanced / Lean)", icon=":material/compare:"):
+            render_recommendation_cards(
+                shown_options,
+                region_,
+                model_,
+                target=chosen_target,
+                ahb=use_ahb,
+                oracle_byol=use_byol,
+                sql_license_mode=sql_license_mode,
+            )
+    cost_info = {"monthly": cost["monthly"], "region": region_, "model": model_} if cost else None
+
+    all_targets_recs[chosen_target] = azure_rec
+    ts_stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M")
+
+    def _build_html_report_bytes() -> bytes:
+        def _per_srv_rec(tid: str, s_cpu: float, s_ram: float, s_disk: float):
+            s_cat, _ = all_catalogs[tid]
+            return recommend_target(
+                tid,
+                catalog=s_cat,
+                cpu_arch=ss.get(f"cfg_cpu_arch_{k}_{tid}", "Auto"),
+                series_gen=ss.get(f"cfg_series_gen_{k}_{tid}", "Auto"),
+                source_cpu_profile=source_cpu_profile,
+                vcpus=s_cpu,
+                ram_gb=s_ram,
+                disk_gb=s_disk,
+                source_engine=source_engine,
+                is_production=is_prod_workload,
+                ha_override=ha_enabled,
+                peak_cpu_pct=peak_cpu,
+                working_set_gb=working_set,
+                memory_profile=mem_profile,
+                sql_db_tier=sqldb_tier,
+                sql_mi_tier=sqlmi_tier,
+                ahb=use_ahb,
+                sql_license_mode=sql_license_mode,
+                oracle_byol=use_byol,
+            )
+
+        measured_map = {
+            "Peak CPU %": f"{peak_cpu:g}%" if peak_cpu else None,
+            "Working set (GB)": f"{working_set:g} GB" if working_set else None,
+            "Memory profile": mem_profile if mem_profile and mem_profile != "Auto" else None,
+            "Monthly growth (GB/mo)": f"{growth:g} GB/mo" if growth else None,
+            "Peak IOPS": f"{int(peak_iops):,}" if peak_iops else None,
+        }
+        html_doc = generate_assessment_html_report(
+            app_info=app_info,
+            servers_df=filtered_servers_df,
+            total_domain_servers=len(domain_df),
+            chosen_target=chosen_target,
+            all_targets_recs=all_targets_recs,
+            catalog_sources=all_catalog_labels,
+            cost_fn=cost_for,
+            region=region_,
+            initial_model=model_,
+            initial_sql_license=sql_license_mode,
+            initial_oracle_byol=use_byol,
+            is_production=is_prod_workload,
+            ha_enabled=ha_enabled,
+            chosen_domain=chosen_domain,
+            source_engine=source_engine,
+            source_cpu_profile=source_cpu_profile,
+            n_measured_inputs=n_given,
+            measured_inputs=measured_map,
+            selected_options=shown_options,
+            baseline_sku=baseline_rec["recommended_sku"]["sku"],
+            per_server_recommend_fn=_per_srv_rec,
+        )
+        return html_doc.encode("utf-8")
+
     with dl_slot.container(horizontal=True, horizontal_alignment="right"):
+        st.download_button(
+            label="Report (.html)",
+            icon=":material/html:",
+            type="primary",
+            data=_build_html_report_bytes,
+            file_name=f"{selected_app_num}_AzureMigrationAssessment_{ts_stamp}.html",
+            mime="text/html",
+            key=f"dl_html_{selected_app_num}",
+        )
         st.download_button(
             label="Excel (.xlsx)",
             icon=":material/table_view:",
@@ -693,57 +899,22 @@ with st.container(border=True):
             key=f"dl_md_{selected_app_num}",
         )
 
-    vm_cap = why["storage_sizing"].get("vm_iops_cap")
-    st.caption(PRICING_CAPTION)
-    if peak_cpu:
-        st.caption("Same sizing at three CPU targets. Conservative leaves the most headroom, Lean the least.")
-    else:
-        st.caption("Sized 1:1 to allocated source cores. Enter **Peak CPU %** in Step 1 (CPU tab) to compare "
-                   "Conservative, Balanced, and Lean options.")
+    # Compact sizing readiness & alerts block (duplicate Cost breakdown removed)
+    st.progress(n_given / 6, text=f"Sizing inputs: {n_given} of 6 measured workload metrics provided (others use baseline defaults).")
 
-    if cost:
-        with st.expander("Cost breakdown", icon=":material/payments:"):
-            st.markdown(
-                f"- Compute: **{money(cost['compute'])}**\n"
-                f"- Storage: **{money(cost['storage'])}**\n"
-                f"- Extra IOPS: **{money(cost['iops'])}**\n"
-                f"- Per month, {ha_option.split(' (')[0].lower()}"
-            )
-            for n_ in cost["notes"]:
-                st.caption(n_)
-            st.caption(PRICING_CAPTION)
-
-    st.progress(n_given / 6, text=f"Sizing uses {n_given} of 6 measured inputs. The rest are default estimates.")
-
-    if n_given:
-        b, a = baseline_rec, azure_rec
-        if b["recommended_sku"]["sku"] != a["recommended_sku"]["sku"]:
-            st.info(
-                f"Your inputs moved the SKU from `{b['recommended_sku']['sku']}` to `{a['recommended_sku']['sku']}`.",
-                icon=":material/compare_arrows:",
-            )
-        else:
-            st.caption(
-                f"Your inputs kept the SKU at `{a['recommended_sku']['sku']}`. "
-                f"Storage ({b['target_storage_gib']:,} to {a['target_storage_gib']:,} GiB) and IOPS notes may still differ."
-            )
-
-    if azure_rec.get("extra_iops_to_buy"):
-        sto_label = "Next-gen General Purpose" if chosen_target == TARGET_SQL_MI else "Premium SSD v2"
-        st.caption(
-            f":material/shopping_cart: Buy about **{azure_rec['extra_iops_to_buy']:,} extra IOPS** on {sto_label} "
-            "(billed separately) to cover peak + 30%."
+    if n_given and baseline_rec["recommended_sku"]["sku"] != azure_rec["recommended_sku"]["sku"]:
+        st.info(
+            f"Your measured inputs shifted the recommended SKU from `{baseline_rec['recommended_sku']['sku']}` to `{azure_rec['recommended_sku']['sku']}`.",
+            icon=":material/compare_arrows:",
         )
     if azure_rec.get("connections"):
         cn = azure_rec["connections"]
         (st.warning if cn["pct"] > 80 else st.success)(cn["message"], icon=":material/cable:")
     if azure_rec.get("capacity_warning"):
         st.error(azure_rec["capacity_warning"], icon=":material/error:")
-    if not vm_cap:
-        st.caption("VM IOPS cap for this SKU is not in our data, so effective IOPS may be lower.")
     if sku_meta["tier"] == "Burstable":
         st.warning(
-            "Dev/test only. Burstable is not supported for production. Stop the server off-hours.",
+            "Dev/test only. Burstable is not supported for production workloads. Stop the server off-hours.",
             icon=":material/warning:",
         )
 
@@ -775,6 +946,7 @@ if len(filtered_servers_df) > 1:
                 peak_cpu_pct=peak_cpu,
                 working_set_gb=working_set,
                 memory_profile=mem_profile,
+                sql_db_tier=sqldb_tier,
                 sql_mi_tier=sqlmi_tier,
                 ahb=use_ahb,
                 sql_license_mode=sql_license_mode,
