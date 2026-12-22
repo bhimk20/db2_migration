@@ -1,0 +1,893 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Hardware Recommendation Reasoning — APP0001 (Customer Portal)</title>
+<style>
+  :root {
+    --navy: #2b285c;
+    --azure: #0078d4;
+    --azure-dark: #005a9e;
+    --azure-tint: #f0f6fc;
+    --bg: #ffffff;
+    --surface: #f8fafc;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --muted: #475569;
+    --green: #107c10;
+    --green-bg: #ecfdf5;
+    --amber: #b45309;
+    --amber-bg: #fffbeb;
+    --purple: #6d28d9;
+    --purple-bg: #f5f3ff;
+    --radius: 8px;
+    --font: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 14.5px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+  .num { font-variant-numeric: tabular-nums; }
+
+  /* Header Bar */
+  .topbar {
+    background: var(--navy);
+    color: #ffffff;
+    padding: 16px 28px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    position: sticky;
+    top: 0;
+    z-index: 40;
+  }
+  .topbar h1 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+  .topbar-sub {
+    font-size: 12.5px;
+    opacity: 0.85;
+  }
+  .topbar-actions {
+    display: flex;
+    gap: 8px;
+  }
+  .btn-light {
+    background: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 5px;
+    padding: 6px 12px;
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .btn-light:hover { background: rgba(255, 255, 255, 0.24); }
+
+  /* Layout Container */
+  .container {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 28px 24px 56px;
+  }
+
+  /* Hero Context Banner */
+  .hero {
+    background: var(--azure-tint);
+    border: 1px solid #cce3f8;
+    border-left: 4px solid var(--azure);
+    border-radius: var(--radius);
+    padding: 18px 22px;
+    margin-bottom: 28px;
+  }
+  .hero-title {
+    font-size: 18px;
+    font-weight: 700;
+    margin: 0 0 6px;
+    color: var(--text);
+  }
+  .hero-desc {
+    margin: 0 0 14px;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .pill-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-size: 12.5px;
+    color: var(--text);
+    font-weight: 500;
+  }
+  .pill strong { color: var(--azure-dark); }
+
+  /* Section Titles */
+  .section {
+    margin-bottom: 36px;
+  }
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    margin-bottom: 14px;
+    border-bottom: 2px solid var(--border);
+    padding-bottom: 8px;
+  }
+  .step-badge {
+    background: var(--azure);
+    color: #ffffff;
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 3px 9px;
+    border-radius: 999px;
+  }
+  .section-head h2 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 700;
+  }
+  .section-intro {
+    margin: 0 0 16px;
+    color: var(--muted);
+  }
+
+  /* Step 1 Formula Cards */
+  .formula-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+  .formula-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+  }
+  .formula-k {
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .formula-v {
+    font-size: 24px;
+    font-weight: 700;
+    color: var(--azure-dark);
+    margin-bottom: 8px;
+  }
+  .formula-math {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    background: #ffffff;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 6px 9px;
+    margin-bottom: 8px;
+    color: var(--text);
+  }
+  .formula-why {
+    font-size: 12.5px;
+    color: var(--muted);
+    margin: 0;
+  }
+
+  .callout {
+    background: var(--amber-bg);
+    border: 1px solid #fde68a;
+    border-left: 4px solid var(--amber);
+    border-radius: var(--radius);
+    padding: 12px 16px;
+    font-size: 13.5px;
+    color: #78350f;
+  }
+  .callout strong { color: #78350f; }
+
+  /* Comparison Table */
+  .table-wrap {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow-x: auto;
+    background: #ffffff;
+  }
+  table.summary-table {
+    width: 100%;
+    border-collapse: collapse;
+    min-width: 860px;
+  }
+  table.summary-table th {
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    text-align: left;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  table.summary-table td {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+    font-size: 13.5px;
+  }
+  table.summary-table tr:last-child td { border-bottom: none; }
+  table.summary-table tr:hover td { background: #fafcff; }
+  .sku-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px;
+    font-weight: 600;
+    background: var(--azure-tint);
+    color: var(--azure-dark);
+    padding: 2px 7px;
+    border-radius: 4px;
+    display: inline-block;
+  }
+  .tag {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    margin-top: 4px;
+  }
+  .tag-paas { background: var(--green-bg); color: var(--green); }
+  .tag-iaas { background: var(--amber-bg); color: var(--amber); }
+  .price-sub { font-size: 11.5px; color: var(--muted); display: block; margin-top: 2px; }
+
+  /* Filter Pills for Step 3 */
+  .filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+  .filter-btn {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 6px 14px;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text);
+    cursor: pointer;
+  }
+  .filter-btn:hover { border-color: var(--azure); color: var(--azure-dark); }
+  .filter-btn.active {
+    background: var(--azure);
+    border-color: var(--azure);
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  /* Service Deep-Dive Cards */
+  .service-card {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: #ffffff;
+    margin-bottom: 16px;
+    overflow: hidden;
+  }
+  .service-card.hidden { display: none; }
+  .service-card-head {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 14px 18px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .service-title-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .service-badge {
+    background: var(--navy);
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 8px;
+    border-radius: 4px;
+    letter-spacing: 0.04em;
+  }
+  .service-name {
+    font-size: 16px;
+    font-weight: 700;
+  }
+  .service-cost {
+    text-align: right;
+  }
+  .service-cost-main {
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .service-cost-alt {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .service-body {
+    padding: 16px 18px 18px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 16px;
+  }
+  .reason-block {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 12px 14px;
+  }
+  .reason-block h4 {
+    margin: 0 0 6px;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--azure-dark);
+  }
+  .reason-block p {
+    margin: 0;
+    font-size: 13px;
+    color: var(--text);
+  }
+  .reason-block.highlight {
+    background: var(--azure-tint);
+    border-color: #bfdbfe;
+  }
+  .reason-block.warn {
+    background: var(--amber-bg);
+    border-color: #fde68a;
+  }
+  .reason-block.warn h4 { color: var(--amber); }
+
+  /* Step Ladder Visual */
+  .ladder {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 8px;
+  }
+  .rung {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: #ffffff;
+    color: var(--muted);
+  }
+  .rung.too-small { text-decoration: line-through; opacity: 0.65; }
+  .rung.picked {
+    background: var(--azure);
+    border-color: var(--azure);
+    color: #ffffff;
+    font-weight: 700;
+  }
+
+  /* FAQ Accordions */
+  details.faq {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    margin-bottom: 10px;
+    background: #ffffff;
+  }
+  details.faq > summary {
+    padding: 13px 16px;
+    font-weight: 600;
+    font-size: 14px;
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: var(--surface);
+    border-radius: var(--radius);
+  }
+  details.faq[open] > summary {
+    border-bottom: 1px solid var(--border);
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+  details.faq > summary::-webkit-details-marker { display: none; }
+  .faq-chev { color: var(--muted); font-size: 12px; transition: transform 0.15s ease; }
+  details.faq[open] .faq-chev { transform: rotate(180deg); }
+  .faq-body {
+    padding: 14px 16px;
+    font-size: 13.5px;
+    color: var(--text);
+  }
+  .faq-body p { margin: 0 0 8px; }
+  .faq-body p:last-child { margin-bottom: 0; }
+
+  .footer {
+    margin-top: 32px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  @media print {
+    .topbar { position: static; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .topbar-actions, .filter-bar { display: none !important; }
+    .service-card.hidden { display: block !important; }
+    details.faq { break-inside: avoid; }
+    .service-card { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div>
+    <h1>Hardware Recommendation Reasoning Guide</h1>
+    <div class="topbar-sub">APP0001 · Customer Portal &mdash; How Azure Migration Assistant sizes all 5 Azure database targets</div>
+  </div>
+  <div class="topbar-actions">
+    <button class="btn-light" onclick="toggleAllFaqs(true)">Expand all Q&amp;As</button>
+    <button class="btn-light" onclick="window.print()">Print / Save PDF</button>
+  </div>
+</header>
+
+<main class="container">
+
+  <!-- HERO CONTEXT -->
+  <section class="hero">
+    <h2 class="hero-title">What was assessed: APP0001 (Customer Portal)</h2>
+    <p class="hero-desc">
+      Use this guide to explain to stakeholders <strong>why each Azure service received a different SKU, core count, storage size, and price</strong> from the exact same on-premises server.
+    </p>
+    <div class="pill-row">
+      <span class="pill">Server: <strong>db01.prod.corp.local</strong> (1 of 2)</span>
+      <span class="pill">Source Engine: <strong>IBM Db2 (x86_64)</strong></span>
+      <span class="pill">Source Hardware: <strong class="num">16 vCPUs · 64 GB RAM · 1,000 GB Disk</strong></span>
+      <span class="pill">Measured Input: <strong class="num">Peak CPU 80%</strong> (1 of 6 provided)</span>
+      <span class="pill">Environment: <strong>Production · Zone-Redundant HA</strong></span>
+      <span class="pill">Region / Currency: <strong>canadacentral · CAD</strong></span>
+    </div>
+  </section>
+
+  <!-- STEP 1: BASELINE TARGETS -->
+  <section class="section">
+    <div class="section-head">
+      <span class="step-badge">Step 1</span>
+      <h2>Common Baseline Targets (Computed Once for All 5 Services)</h2>
+    </div>
+    <p class="section-intro">
+      Before looking at any Azure SKU catalog, the sizing engine translates your on-premises hardware and measured workload inputs into three universal target numbers:
+    </p>
+
+    <div class="formula-grid">
+      <div class="formula-card">
+        <div class="formula-k">Target Compute</div>
+        <div class="formula-v num">20 vCores</div>
+        <div class="formula-math">ceil(16 vCPUs &times; 80% / 65%) = ceil(19.69) = 20</div>
+        <p class="formula-why">
+          Because <strong>Peak CPU = 80%</strong> was provided, compute is sized so peak load sits at <strong>65% utilization</strong> (Balanced profile), leaving 35% burst headroom.
+        </p>
+      </div>
+
+      <div class="formula-card">
+        <div class="formula-k">Target Memory</div>
+        <div class="formula-v num">80.0 GiB RAM</div>
+        <div class="formula-math">64 GB &times; 1.25 headroom = 80.0 GiB</div>
+        <p class="formula-why">
+          No hot working set was entered, so the app applies a <strong>1.25&times; safety buffer</strong> to source RAM. Target RAM-to-vCore ratio = <strong>4.0 GiB/vCore</strong>.
+        </p>
+      </div>
+
+      <div class="formula-card">
+        <div class="formula-k">Target Storage</div>
+        <div class="formula-v num">1,300 GiB</div>
+        <div class="formula-math">1,000 GB &times; 1.30 overhead = 1,300 GiB</div>
+        <p class="formula-why">
+          Adds <strong>+30% overhead</strong> for transaction logs, WAL/MVCC, tempdb, redo/FRA, and near-term growth before each service applies its own rounding step.
+        </p>
+      </div>
+
+      <div class="formula-card">
+        <div class="formula-k">High Availability</div>
+        <div class="formula-v">Zone-Redundant</div>
+        <div class="formula-math">Production workload &rarr; HA = ON</div>
+        <p class="formula-why">
+          Production databases default to <strong>Cross-AZ High Availability</strong> (standby replica or second VM in another Availability Zone).
+        </p>
+      </div>
+    </div>
+
+    <div class="callout">
+      <strong>Key takeaway for the team:</strong> All 5 services start from the exact same target — <strong>20 vCores, 80 GiB RAM, 1,300 GiB storage, Zone-Redundant HA</strong>. The differences below come strictly from each Azure service's available SKU steps, memory-per-core ratios, and storage rounding rules.
+    </div>
+  </section>
+
+  <!-- STEP 2: AT-A-GLANCE COMPARISON -->
+  <section class="section">
+    <div class="section-head">
+      <span class="step-badge">Step 2</span>
+      <h2>Side-by-Side Summary: Why Every Target Landed on a Different Shape</h2>
+    </div>
+    <div class="table-wrap">
+      <table class="summary-table">
+        <thead>
+          <tr>
+            <th>Target Service</th>
+            <th>Recommended SKU</th>
+            <th>Compute &amp; RAM</th>
+            <th>Storage &amp; IOPS</th>
+            <th>Monthly (CAD, PAYG)</th>
+            <th>#1 Reason for This Exact Hardware</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Azure PostgreSQL</strong><br><span class="tag tag-paas">PaaS</span></td>
+            <td><span class="sku-code">Standard_D32ads_v5</span><br><span class="price-sub">AMD EPYC Milan (v5)</span></td>
+            <td class="num"><strong>32 vCores</strong><br>128 GiB RAM</td>
+            <td class="num">1,300 GiB<br><span class="price-sub">12,000 free IOPS</span></td>
+            <td class="num"><strong>CA$7,077.07</strong><span class="price-sub">No DB license fee</span></td>
+            <td>No 20 or 24 vCore SKU exists in D-Series v5 — next step above 16 is <strong>32 vCores</strong>.</td>
+          </tr>
+          <tr>
+            <td><strong>Azure SQL Database</strong><br><span class="tag tag-paas">PaaS</span></td>
+            <td><span class="sku-code">GP_Gen5_20</span><br><span class="price-sub">Intel Broadwell (Gen5)</span></td>
+            <td class="num"><strong>20 vCores</strong><br>102 GiB RAM</td>
+            <td class="num">1,300 GiB<br><span class="price-sub">12,800 IOPS (auto)</span></td>
+            <td class="num"><strong>CA$8,668.76</strong><span class="price-sub">CA$6,579.50 w/ AHB</span></td>
+            <td>Exact <strong>20 vCore</strong> match on Gen5 (5.1 GiB/vCore = 102 GiB RAM); storage &lt; 4 TB cap.</td>
+          </tr>
+          <tr>
+            <td><strong>Azure SQL MI</strong><br><span class="tag tag-paas">PaaS</span></td>
+            <td><span class="sku-code">GP_PremiumSeries_20</span><br><span class="price-sub">Intel Ice Lake (Premium)</span></td>
+            <td class="num"><strong>20 vCores</strong><br>140 GiB RAM</td>
+            <td class="num">1,312 GiB<br><span class="price-sub">3,936 free IOPS</span></td>
+            <td class="num"><strong>CA$8,879.79</strong><span class="price-sub">CA$6,790.53 w/ AHB</span></td>
+            <td>SQL MI Gen5 has <strong>no 20-vCore step</strong> (jumps 16&rarr;24); Premium-series fits in <strong>20 vCores</strong>.</td>
+          </tr>
+          <tr>
+            <td><strong>Oracle Database@Azure</strong><br><span class="tag tag-paas">PaaS</span></td>
+            <td><span class="sku-code">ADB-S_48ECPU</span><br><span class="price-sub">Managed Exadata (ECPU)</span></td>
+            <td class="num"><strong>48 ECPUs</strong><br>96 GiB RAM</td>
+            <td class="num">2,048 GiB<br><span class="price-sub">120,000 IOPS</span></td>
+            <td class="num"><strong>CA$34,815.97</strong><span class="price-sub">CA$9,231.23 w/ BYOL</span></td>
+            <td><strong>RAM-driven:</strong> 2 GiB/ECPU needs 40 ECPUs for 80 GiB RAM &rarr; next catalog step is <strong>48</strong>.</td>
+          </tr>
+          <tr>
+            <td><strong>Oracle on Azure VMs</strong><br><span class="tag tag-iaas">IaaS</span></td>
+            <td><span class="sku-code">Standard_E20ds_v5</span><br><span class="price-sub">Intel Ice Lake (v5)</span></td>
+            <td class="num"><strong>20 Active vCPUs</strong><br>160 GiB RAM</td>
+            <td class="num">1,300 GiB<br><span class="price-sub">12,000 free IOPS</span></td>
+            <td class="num"><strong>CA$3,588.23</strong><span class="price-sub">Infra only (BYOL)</span></td>
+            <td>Exact <strong>20 active vCPUs</strong> (~10 Oracle proc licenses/VM) with plenty of RAM (160 GiB).</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- STEP 3: SERVICE-BY-SERVICE DEEP DIVE -->
+  <section class="section">
+    <div class="section-head">
+      <span class="step-badge">Step 3</span>
+      <h2>Service-by-Service Hardware Reasoning</h2>
+    </div>
+    <p class="section-intro">Filter to a single service when presenting to your team, or view all five together:</p>
+
+    <div class="filter-bar" id="filter-bar">
+      <button class="filter-btn active" data-filter="all">All 5 Services</button>
+      <button class="filter-btn" data-filter="postgresql">Azure PostgreSQL</button>
+      <button class="filter-btn" data-filter="sql_db">Azure SQL Database</button>
+      <button class="filter-btn" data-filter="sql_mi">Azure SQL MI</button>
+      <button class="filter-btn" data-filter="oracle_db_azure">Oracle Database@Azure</button>
+      <button class="filter-btn" data-filter="oracle_vm">Oracle on Azure VMs</button>
+    </div>
+
+    <!-- 1. PostgreSQL -->
+    <article class="service-card" data-service="postgresql">
+      <div class="service-card-head">
+        <div class="service-title-group">
+          <span class="service-badge">PG</span>
+          <span class="service-name">Azure Database for PostgreSQL Flexible Server</span>
+          <span class="sku-code">Standard_D32ads_v5</span>
+        </div>
+        <div class="service-cost">
+          <div class="service-cost-main num">CA$7,077.07 / mo</div>
+          <div class="service-cost-alt">1Y Reserved: CA$4,433.25 · 3Y: CA$3,112.45</div>
+        </div>
+      </div>
+      <div class="service-body">
+        <div class="reason-block highlight">
+          <h4>Why 32 vCores instead of 20?</h4>
+          <p>Azure PostgreSQL D-Series v5 only offers fixed vCore steps. <strong>16 vCores (64 GiB)</strong> falls short of both targets (20 vCores &amp; 80 GiB), so the smallest valid SKU is <strong>32 vCores (128 GiB)</strong>.</p>
+          <div class="ladder">
+            <span class="rung too-small">2</span>
+            <span class="rung too-small">4</span>
+            <span class="rung too-small">8</span>
+            <span class="rung too-small">16</span>
+            <span class="rung picked">32 &check;</span>
+            <span class="rung">48</span>
+            <span class="rung">64</span>
+            <span class="rung">96</span>
+          </div>
+        </div>
+        <div class="reason-block">
+          <h4>Why General Purpose &amp; AMD v5 (EPYC Milan)?</h4>
+          <p>Production workloads exclude Burstable (B-Series lacks Zone-Redundant HA and Premium SSD v2). Target RAM ratio is <strong>4.0 GiB/vCore</strong>, matching General Purpose (4 GiB/vCore). <strong>AMD v5</strong> is the Azure Portal production baseline in Canada Central.</p>
+        </div>
+        <div class="reason-block">
+          <h4>Storage, IOPS &amp; HA Cost</h4>
+          <p>Exact <strong>1,300 GiB</strong> on Premium SSD v2. Disks &ge; 400 GiB include <strong>12,000 free IOPS</strong> (CA$0 extra IOPS). Zone-Redundant HA provisions a standby server, billing compute and storage <strong>2&times;</strong>.</p>
+        </div>
+      </div>
+    </article>
+
+    <!-- 2. SQL Database -->
+    <article class="service-card" data-service="sql_db">
+      <div class="service-card-head">
+        <div class="service-title-group">
+          <span class="service-badge">SQL DB</span>
+          <span class="service-name">Azure SQL Database (PaaS)</span>
+          <span class="sku-code">GP_Gen5_20</span>
+        </div>
+        <div class="service-cost">
+          <div class="service-cost-main num">CA$8,668.76 / mo</div>
+          <div class="service-cost-alt">With AHB: CA$6,579.50 · 3Y + AHB: CA$4,479.40</div>
+        </div>
+      </div>
+      <div class="service-body">
+        <div class="reason-block highlight">
+          <h4>Why an exact 20-vCore match?</h4>
+          <p>Unlike PostgreSQL, Azure SQL Database Gen5 provides fine-grained vCore steps including <strong>20 vCores</strong>, hitting your compute target with zero wasted cores.</p>
+          <div class="ladder">
+            <span class="rung too-small">...12</span>
+            <span class="rung too-small">14</span>
+            <span class="rung too-small">16</span>
+            <span class="rung too-small">18</span>
+            <span class="rung picked">20 &check;</span>
+            <span class="rung">24</span>
+            <span class="rung">32</span>
+            <span class="rung">40</span>
+          </div>
+        </div>
+        <div class="reason-block">
+          <h4>Why General Purpose &amp; Gen5 (Intel Broadwell)?</h4>
+          <p>Storage (<strong>1,300 GiB</strong>) is well below the 4 TB (4,096 GiB) General Purpose cap, so Hyperscale isn't needed. Gen5 gives <strong>5.1 GiB/vCore</strong> = <strong>102 GiB RAM</strong>, comfortably beating the 80 GiB target at the lowest baseline cost.</p>
+        </div>
+        <div class="reason-block">
+          <h4>Storage, IOPS &amp; Licensing</h4>
+          <p>Exact <strong>1,300 GiB</strong>; IOPS scale automatically with vCores (<strong>12,800 IOPS</strong>, no IOPS slider). PAYG includes <strong>CA$2,089.26/mo</strong> for SQL Server licensing, which drops to <strong>CA$0</strong> under Azure Hybrid Benefit.</p>
+        </div>
+      </div>
+    </article>
+
+    <!-- 3. SQL MI -->
+    <article class="service-card" data-service="sql_mi">
+      <div class="service-card-head">
+        <div class="service-title-group">
+          <span class="service-badge">SQL MI</span>
+          <span class="service-name">Azure SQL Managed Instance (PaaS)</span>
+          <span class="sku-code">GP_PremiumSeries_20</span>
+        </div>
+        <div class="service-cost">
+          <div class="service-cost-main num">CA$8,879.79 / mo</div>
+          <div class="service-cost-alt">With AHB: CA$6,790.53 · 3Y + AHB: CA$5,097.00</div>
+        </div>
+      </div>
+      <div class="service-body">
+        <div class="reason-block highlight">
+          <h4>Why Premium-series instead of Gen5?</h4>
+          <p>In SQL MI, <strong>Gen5 skips 20 vCores</strong> (jumps 16 &rarr; 24), which would over-provision 24 vCores and 24 SQL licenses. <strong>Premium-series (Intel Ice Lake)</strong> offers <strong>20 vCores (140 GiB RAM)</strong>, winning on fewer vCores and newer CPUs.</p>
+          <div class="ladder">
+            <span class="rung too-small">Gen5: 16</span>
+            <span class="rung">Gen5: 24</span>
+            <span class="rung picked">Premium: 20 &check;</span>
+          </div>
+        </div>
+        <div class="reason-block">
+          <h4>Why 1,312 GiB storage instead of 1,300 GiB?</h4>
+          <p>Azure SQL Managed Instance allocates storage strictly in <strong>32 GiB increments</strong>: <code>ceil(1,300 / 32) &times; 32 = 41 &times; 32 = 1,312 GiB</code>.</p>
+        </div>
+        <div class="reason-block">
+          <h4>Why 3,936 Effective IOPS?</h4>
+          <p>Next-gen General Purpose includes <strong>3 free IOPS per GB</strong> (<code>3 &times; 1,312 = 3,936 IOPS</code>, scalable up to 32,000 via the IOPS slider). Since no Peak IOPS was entered, no paid extra IOPS were added.</p>
+        </div>
+      </div>
+    </article>
+
+    <!-- 4. Oracle Database@Azure -->
+    <article class="service-card" data-service="oracle_db_azure">
+      <div class="service-card-head">
+        <div class="service-title-group">
+          <span class="service-badge">ORA PaaS</span>
+          <span class="service-name">Oracle Database@Azure (Autonomous Serverless)</span>
+          <span class="sku-code">ADB-S_48ECPU</span>
+        </div>
+        <div class="service-cost">
+          <div class="service-cost-main num">CA$34,815.97 / mo</div>
+          <div class="service-cost-alt">With Oracle BYOL: CA$9,231.23 / mo</div>
+        </div>
+      </div>
+      <div class="service-body">
+        <div class="reason-block highlight">
+          <h4>Why 48 ECPUs when CPU only needed 20?</h4>
+          <p>Autonomous Serverless fixes memory at <strong>~2 GiB RAM per ECPU</strong>. Meeting <strong>80 GiB RAM</strong> requires <code>80 / 2 = 40 ECPUs</code>. Rounding up to the next catalog step gives <strong>48 ECPUs (96 GiB RAM)</strong>. Because RAM dominates CPU, Conservative/Balanced/Lean all land on 48 ECPUs.</p>
+          <div class="ladder">
+            <span class="rung too-small">16</span>
+            <span class="rung too-small">24</span>
+            <span class="rung too-small">32</span>
+            <span class="rung picked">48 &check;</span>
+            <span class="rung">64</span>
+            <span class="rung">96</span>
+          </div>
+        </div>
+        <div class="reason-block">
+          <h4>Why 2,048 GiB storage instead of 1,300 GiB?</h4>
+          <p>Autonomous Serverless provisions in 1 GiB steps under 1 TB, but in <strong>whole 1 TB (1,024 GiB) steps at &ge; 1 TB</strong>. Therefore 1,300 GiB rounds up to <strong>2 TB (2,048 GiB)</strong>.</p>
+        </div>
+        <div class="reason-block warn">
+          <h4>Why is the cost CA$34,815.97/mo?</h4>
+          <p>Two factors: <strong>License Included</strong> (CA$0.48048/ECPU/hr vs CA$0.115401/hr BYOL) plus <strong>Autonomous Data Guard (Cross-AZ)</strong>, which doubles compute &amp; storage. Switching to <strong>BYOL</strong> cuts the cost by <strong>73%</strong> to <strong>CA$9,231.23/mo</strong>.</p>
+        </div>
+      </div>
+    </article>
+
+    <!-- 5. Oracle on Azure VMs -->
+    <article class="service-card" data-service="oracle_vm">
+      <div class="service-card-head">
+        <div class="service-title-group">
+          <span class="service-badge">ORA VM</span>
+          <span class="service-name">Oracle Database on Azure Virtual Machines (IaaS)</span>
+          <span class="sku-code">Standard_E20ds_v5</span>
+        </div>
+        <div class="service-cost">
+          <div class="service-cost-main num">CA$3,588.23 / mo</div>
+          <div class="service-cost-alt">1Y Reserved: CA$2,234.27 · 3Y: CA$1,540.87 (Infra only)</div>
+        </div>
+      </div>
+      <div class="service-body">
+        <div class="reason-block highlight">
+          <h4>Why Standard_E20ds_v5 (20 Active vCPUs)?</h4>
+          <p>For Oracle on VMs, the #1 goal is <strong>minimizing active vCPUs</strong> because Oracle Enterprise Edition is licensed per 2 vCPUs (~10 processor licenses/VM). <strong>E20ds_v5</strong> (Intel Ice Lake, 8 GiB/vCPU) hits 20 vCPUs exactly with <strong>160 GiB RAM</strong>.</p>
+        </div>
+        <div class="reason-block">
+          <h4>Why wasn't a Constrained-Core VM picked?</h4>
+          <p>Constrained-core VMs (e.g., <code>E32-16ds_v5</code>) only save licenses when RAM forces a larger VM than CPU requires. Here RAM (80 GiB) fits easily inside a standard 20-vCPU E-series VM, so no core-constraining was needed.</p>
+        </div>
+        <div class="reason-block warn">
+          <h4>Important Caveat: Infrastructure Cost Only</h4>
+          <p><strong>CA$3,588.23/mo</strong> covers <strong>2 VMs (Oracle Data Guard)</strong> + 1,300 GiB Premium SSD v2 (12,000 free IOPS) for <strong>Azure infrastructure only</strong>. Oracle DB software licenses (BYOL) and manual OS/DB/RMAN operations are separate.</p>
+        </div>
+      </div>
+    </article>
+  </section>
+
+  <!-- STEP 4: TEAM Q&A CHEAT SHEET -->
+  <section class="section">
+    <div class="section-head">
+      <span class="step-badge">Step 4</span>
+      <h2>Team Q&amp;A Cheat Sheet</h2>
+    </div>
+    <p class="section-intro">Quick, accurate answers to the questions stakeholders most often ask when reviewing the HTML assessment report:</p>
+
+    <details class="faq" open>
+      <summary>
+        <span>1. Why does Oracle Database@Azure have the blue "RECOMMENDED" banner if it's the most expensive?</span>
+        <span class="faq-chev">&#9662;</span>
+      </summary>
+      <div class="faq-body">
+        <p>The <strong>RECOMMENDED</strong> banner in the exported HTML report simply highlights <strong>whichever target service was selected in the app when the report was downloaded</strong>. It is not an automated ranking saying Oracle PaaS is the cheapest or best overall target. If you select Azure SQL Database or Azure PostgreSQL before clicking Download Report, that column receives the highlight instead.</p>
+      </div>
+    </details>
+
+    <details class="faq">
+      <summary>
+        <span>2. Why is Oracle on Azure VMs (CA$3,588/mo) so much cheaper than the PaaS options?</span>
+        <span class="faq-chev">&#9662;</span>
+      </summary>
+      <div class="faq-body">
+        <p>Two reasons: <strong>(1) Licensing is excluded</strong> — the figure is Azure VM + disk infrastructure only and assumes Bring Your Own Oracle License (BYOL), whereas SQL DB/MI PAYG and Oracle PaaS LI include database software licenses. <strong>(2) Operational overhead</strong> — IaaS requires your team to manage OS patching, Oracle patching, RMAN backups, and Data Guard failover manually (reflected in its <em>Low</em> Operational Ease score).</p>
+      </div>
+    </details>
+
+    <details class="faq">
+      <summary>
+        <span>3. Why did the app bump 16 source vCPUs up to 20 vCores?</span>
+        <span class="faq-chev">&#9662;</span>
+      </summary>
+      <div class="faq-body">
+        <p>Because <strong>Peak CPU = 80%</strong> was provided for this server. Running a production database at 80% peak leaves little room for traffic spikes or maintenance jobs, so the Balanced sizing profile targets <strong>65% peak utilization</strong> in Azure: <code>ceil(16 &times; 0.80 / 0.65) = 20 vCores</code>. If Peak CPU is lower (e.g., 40%), the app right-sizes <em>down</em> instead of up.</p>
+      </div>
+    </details>
+
+    <details class="faq">
+      <summary>
+        <span>4. How can we reduce these monthly estimates?</span>
+        <span class="faq-chev">&#9662;</span>
+      </summary>
+      <div class="faq-body">
+        <p>There are three immediate levers:</p>
+        <p>&bull; <strong>Provide more measured inputs:</strong> Only 1 of 6 workload metrics was entered, so RAM defaulted to <code>1.25&times;</code> and disk to <code>1.30&times;</code>. Providing actual <em>Hot Working Set (GB)</em> and <em>Peak IOPS</em> right-sizes RAM-driven targets like Oracle PaaS.</p>
+        <p>&bull; <strong>Switch commitment &amp; licensing in the HTML report toolbar:</strong> Toggling <em>1-Year / 3-Year Reserved</em> cuts compute by 20–57%, and enabling <em>Azure Hybrid Benefit (SQL)</em> or <em>BYOL (Oracle)</em> removes license charges immediately.</p>
+        <p>&bull; <strong>Check Zone-Redundant HA:</strong> For non-production or lower-tier apps, disabling Zone-Redundant HA cuts PostgreSQL, Oracle PaaS, and Oracle VM costs roughly in half.</p>
+      </div>
+    </details>
+
+    <details class="faq">
+      <summary>
+        <span>5. Where do the CAD prices come from — are they converted from USD?</span>
+        <span class="faq-chev">&#9662;</span>
+      </summary>
+      <div class="faq-body">
+        <p>No manual FX conversion is used. Prices are fetched <strong>directly in CAD</strong> (<code>currencyCode='CAD'</code>) from the live <strong>Azure Retail Prices API</strong> (<code>prices.azure.com</code>) for <code>canadacentral</code> and the live <strong>Oracle Public Pricelist API</strong>. Estimates include compute, storage, paid extra IOPS, SQL/Oracle licensing (where applicable), and HA configuration; they exclude backup storage overages, Enterprise Agreement discounts, and taxes.</p>
+      </div>
+    </details>
+  </section>
+
+  <footer class="footer">
+    <span>Generated from Azure Migration Assistant sizing rules &amp; APP0001 assessment report (canadacentral · CAD)</span>
+    <span>Self-contained offline HTML — safe to share or print to PDF</span>
+  </footer>
+
+</main>
+
+<script>
+(function () {
+  "use strict";
+  const buttons = document.querySelectorAll("#filter-bar .filter-btn");
+  const cards = document.querySelectorAll(".service-card");
+
+  buttons.forEach(btn => {
+    btn.addEventListener("click", () => {
+      const f = btn.getAttribute("data-filter");
+      buttons.forEach(b => b.classList.toggle("active", b === btn));
+      cards.forEach(c => {
+        const show = f === "all" || c.getAttribute("data-service") === f;
+        c.classList.toggle("hidden", !show);
+      });
+    });
+  });
+
+  window.toggleAllFaqs = function (open) {
+    document.querySelectorAll("details.faq").forEach(d => { d.open = open; });
+  };
+})();
+</script>
+</body>
+</html>

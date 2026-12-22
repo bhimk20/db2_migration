@@ -20,6 +20,7 @@ from core.azure_auth import ARM_BASE_URL, AzureAuthError, arm_get_json, get_vali
 from core.path_manager import APP_DIR
 
 TARGET_POSTGRESQL = "postgresql"
+TARGET_SQL_DB = "sql_db"
 TARGET_SQL_MI = "sql_mi"
 TARGET_ORACLE_PAAS = "oracle_db_azure"
 TARGET_ORACLE_VM = "oracle_vm"
@@ -48,6 +49,80 @@ _PG_VM_IOPS_KNOWN: Dict[str, int] = {
     "Standard_D64ds_v5": 80000, "Standard_D96ds_v5": 80000,
     "Standard_E2ds_v5": 3200, "Standard_E64ds_v5": 80000,
 }
+
+# Azure SQL Database (PaaS Single Database / Elastic Pool vCore) hardware families
+_SQL_DB_FAMILIES: Dict[str, Dict[str, Any]] = {
+    "Gen5": {
+        "label": "Standard-series (Gen5)",
+        "ram_per_vcore": 5.1,
+        "vcores": (2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 32, 40, 80),
+        "tiers": ("General Purpose", "Hyperscale", "Business Critical"),
+        "sku_fam": "Gen5",
+    },
+    "PremiumSeries": {
+        "label": "Premium-series",
+        "ram_per_vcore": 7.0,
+        "vcores": (2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 32, 40, 64, 80, 96, 128),
+        "tiers": ("Hyperscale",),
+        "sku_fam": "PRMS",
+    },
+    "PremiumSeriesMemoryOptimized": {
+        "label": "Premium-series Memory-optimized",
+        "ram_per_vcore": 13.6,
+        "vcores": (2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 32, 40, 64, 80, 96, 128),
+        "tiers": ("Hyperscale",),
+        "sku_fam": "MOPRMS",
+    },
+}
+
+
+def _build_sql_db_skus(
+    region: str,
+    source: str,
+    available_pairs: Optional[set] = None,
+) -> List[Dict[str, Any]]:
+    region_has_az = region.lower() not in NON_AZ_REGIONS if region else True
+    tier_codes = {"General Purpose": "GP", "Hyperscale": "HS", "Business Critical": "BC"}
+    skus: List[Dict[str, Any]] = []
+    for fam_code, fam_spec in _SQL_DB_FAMILIES.items():
+        for tier in fam_spec["tiers"]:
+            if available_pairs is not None and (tier, fam_code) not in available_pairs:
+                continue
+            tcode = tier_codes[tier]
+            max_sto = 102400 if tier == "Hyperscale" else 4096
+            for vc in fam_spec["vcores"]:
+                if tier == "Business Critical":
+                    max_iops = min(204800, vc * 4000)
+                elif tier == "Hyperscale":
+                    max_iops = min(204800, vc * 2560)
+                else:
+                    max_iops = min(20000, vc * 640)
+                skus.append({
+                    "target": TARGET_SQL_DB,
+                    "sku": f"{tcode}_{fam_spec['sku_fam']}_{vc}",
+                    "tier": tier,
+                    "family": fam_spec["label"],
+                    "vcpus": vc,
+                    "memory_gib": round(vc * fam_spec["ram_per_vcore"], 1),
+                    "max_iops": max_iops,
+                    "max_storage_gib": max_sto,
+                    "ha_supported": True,
+                    "zone_redundant": region_has_az,
+                    "source": source,
+                    "meta": {"hardware_family": fam_code, "has_iops_slider": False},
+                })
+    return skus
+
+
+def _build_sql_db_from_retail(region: str) -> List[Dict[str, Any]]:
+    from core.azure_pricing import fetch_sql_db_prices, parse_sql_db_prices
+
+    parsed = parse_sql_db_prices(fetch_sql_db_prices(region))
+    pairs = set((parsed.get("compute") or {}).keys())
+    if not pairs:
+        return []
+    return _build_sql_db_skus(region, "retail_api", available_pairs=pairs)
+
 
 # SQL MI hardware family ratios (RAM GiB per vCore, max storage GiB GP/BC, vCore steps)
 _SQL_MI_FAMILIES: Dict[str, Dict[str, Any]] = {
@@ -633,6 +708,8 @@ def _fallback_catalog(target: str, region: str = "") -> List[Dict[str, Any]]:
             }
             for s in SKU_CATALOG
         ]
+    if target == TARGET_SQL_DB:
+        return _build_sql_db_skus(region, "fallback")
     if target == TARGET_SQL_MI:
         out: List[Dict[str, Any]] = []
         for tier, tcode in (("General Purpose", "GP"), ("Business Critical", "BC")):
@@ -730,7 +807,7 @@ def infer_cpu_meta(item: Dict[str, Any]) -> Tuple[str, str]:
     family = str(item.get("family", ""))
     meta = item.get("meta") or {}
 
-    if target == TARGET_SQL_MI:
+    if target in (TARGET_SQL_MI, TARGET_SQL_DB):
         fam_code = meta.get("hardware_family", "")
         if fam_code == "PremiumSeriesMemoryOptimized" or "memory" in family.lower():
             return "Intel", "Premium-series Memory-optimized"
@@ -764,11 +841,11 @@ def infer_processor_name(item: Dict[str, Any], cpu_arch: str, series_gen: str) -
     """Maps a normalized SKU + (cpu_arch, series_gen) to its underlying Azure processor family."""
     target = item.get("target", TARGET_POSTGRESQL)
     sku = str(item.get("sku", ""))
-    if target == TARGET_SQL_MI:
+    if target in (TARGET_SQL_MI, TARGET_SQL_DB):
         if series_gen == "Gen5":
             return "Intel Broadwell (Standard-series Gen5)"
         if series_gen == "Premium-series":
-            return "Intel Ice Lake (Premium-series · 7–12 GB/vCore)"
+            return "Intel Ice Lake (Premium-series · 7–12 GB/vCore)" if target == TARGET_SQL_MI else "Intel Ice Lake (Premium-series)"
         return "Intel Ice Lake (Premium-series Memory-optimized)"
     if target == TARGET_ORACLE_PAAS:
         if series_gen == "Autonomous Serverless":
@@ -896,6 +973,8 @@ def load_catalog(
     try:
         if target == TARGET_POSTGRESQL:
             skus = _build_pg_from_retail(region)
+        elif target == TARGET_SQL_DB:
+            skus = _build_sql_db_from_retail(region)
         elif target == TARGET_SQL_MI:
             skus = _build_sql_mi_from_retail(region)
         elif target == TARGET_ORACLE_VM:

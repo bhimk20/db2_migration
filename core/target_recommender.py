@@ -18,6 +18,7 @@ from core.azure_catalog import (
     TARGET_ORACLE_PAAS,
     TARGET_ORACLE_VM,
     TARGET_POSTGRESQL,
+    TARGET_SQL_DB,
     TARGET_SQL_MI,
     available_cpu_options,
     enrich_catalog_cpu_meta,
@@ -40,6 +41,12 @@ TARGETS: Dict[str, Dict[str, str]] = {
         "full_name": "Azure Database for PostgreSQL Flexible Server",
         "vcpu_unit": "vCores",
         "icon": ":material/database:",
+    },
+    TARGET_SQL_DB: {
+        "label": "Azure SQL Database",
+        "full_name": "Azure SQL Database (PaaS)",
+        "vcpu_unit": "vCores",
+        "icon": ":material/table_chart:",
     },
     TARGET_SQL_MI: {
         "label": "Azure SQL MI",
@@ -322,6 +329,158 @@ def _recommend_sql_mi(
                 "enabled": ha_enabled,
                 "mode": ha_mode,
                 "justification": ha_just,
+            },
+        },
+    }
+
+
+def _recommend_sql_db(
+    vcpus: float,
+    ram_gb: float,
+    disk_gb: float,
+    catalog: List[Dict[str, Any]],
+    is_production: bool = True,
+    ha_override: Optional[bool] = None,
+    peak_cpu_pct: Optional[float] = None,
+    working_set_gb: Optional[float] = None,
+    growth_gb_per_month: Optional[float] = None,
+    peak_iops: Optional[float] = None,
+    target_cpu_utilization: float = TARGET_CPU_UTILIZATION,
+    sql_db_tier: str = "General Purpose",
+    ahb: bool = False,
+    sql_license_mode: Optional[str] = None,
+    **_,
+) -> Dict[str, Any]:
+    """Sizes Azure SQL Database (PaaS vCore: General Purpose, Hyperscale, or Business Critical)."""
+    min_vc, min_rm = _catalog_bounds(catalog)
+    t = _compute_targets(
+        vcpus, ram_gb, disk_gb,
+        min_vcpus=min_vc, min_ram=min_rm,
+        peak_cpu_pct=peak_cpu_pct, working_set_gb=working_set_gb,
+        growth_gb_per_month=growth_gb_per_month,
+        target_cpu_utilization=target_cpu_utilization,
+        storage_step_gib=1, min_storage_gib=32,
+    )
+    iops_need = int(math.ceil(peak_iops * 1.3)) if peak_iops and peak_iops > 0 else None
+
+    if sql_db_tier in ("General Purpose", "Hyperscale", "Business Critical"):
+        preferred_tier = sql_db_tier
+    else:
+        preferred_tier = "Hyperscale" if t["target_storage_gib"] > 4096 else "General Purpose"
+
+    # GP & BC cap at 4 TB (4,096 GiB); promote to Hyperscale automatically if needed & available
+    if preferred_tier != "Hyperscale" and t["target_storage_gib"] > 4096:
+        if any(s["tier"] == "Hyperscale" for s in catalog):
+            preferred_tier = "Hyperscale"
+
+    pool = [s for s in catalog if s["tier"] == preferred_tier] or catalog
+
+    def _fits(s: Dict[str, Any]) -> bool:
+        if s["vcpus"] < t["target_vcpus"] or s["memory_gib"] < t["target_ram_gib"]:
+            return False
+        if iops_need and (s.get("max_iops") or 10**9) < iops_need:
+            return False
+        if (s.get("max_storage_gib") or 10**9) < t["target_storage_gib"]:
+            return False
+        return True
+
+    candidates = sorted((s for s in pool if _fits(s)), key=lambda s: (s["vcpus"], s["memory_gib"]))
+    if candidates:
+        recommended_sku = candidates[0]
+        capacity_warning = None
+    else:
+        any_fit = sorted((s for s in catalog if _fits(s)), key=lambda s: (s["vcpus"], s["memory_gib"]))
+        if any_fit:
+            recommended_sku = any_fit[0]
+            capacity_warning = None
+        else:
+            recommended_sku = sorted(pool, key=lambda s: (s["vcpus"], s["memory_gib"]))[-1]
+            capacity_warning = (
+                f"Target ({t['target_vcpus']} vCores / {t['target_ram_gib']:.0f} GiB RAM / {t['target_storage_gib']:,} GiB) "
+                f"exceeds largest {preferred_tier} SQL Database SKU ({recommended_sku['sku']}); consider Hyperscale or sharding."
+            )
+
+    ha_enabled = ha_override if ha_override is not None else is_production
+    if ha_enabled:
+        if recommended_sku["tier"] == "Hyperscale":
+            ha_mode = "Zone-Redundant HA (1 HA Replica)"
+        elif recommended_sku["tier"] == "Business Critical":
+            ha_mode = "Zone-Redundant Always On"
+        else:
+            ha_mode = "Zone-Redundant HA (ZRS)"
+    else:
+        ha_mode = "Locally Redundant (Built-in HA)"
+
+    effective_iops = int(recommended_sku.get("max_iops") or (recommended_sku["vcpus"] * 640))
+    effective_license_mode = sql_license_mode or ("Azure Hybrid Benefit" if ahb else "Pay-as-you-go")
+    lic_note = (
+        f"License mode: {effective_license_mode} (SQL Server license cost excluded)."
+        if ahb or effective_license_mode != "Pay-as-you-go"
+        else "SQL Server license included (Pay-as-you-go)."
+    )
+
+    return {
+        "target": TARGET_SQL_DB,
+        "recommended_sku": recommended_sku,
+        "source_vcpus": vcpus,
+        "source_ram_gb": ram_gb,
+        "source_disk_gb": disk_gb,
+        "target_vcpus": t["target_vcpus"],
+        "target_ram_gib": t["target_ram_gib"],
+        "target_storage_gib": t["target_storage_gib"],
+        "ha_enabled": ha_enabled,
+        "preferred_tier": recommended_sku["tier"],
+        "capacity_warning": capacity_warning,
+        "extra_iops_to_buy": 0,
+        "has_iops_slider": False,
+        "iops_needed": iops_need,
+        "connections": None,
+        "effective_iops": effective_iops,
+        "inputs": {
+            "peak_cpu_pct": peak_cpu_pct or None,
+            "working_set_gb": working_set_gb or None,
+            "growth_gb_per_month": growth_gb_per_month or None,
+            "peak_iops": peak_iops or None,
+            "is_production": is_production,
+            "target_cpu_utilization": target_cpu_utilization,
+            "sql_db_tier": recommended_sku["tier"],
+            "ahb": ahb,
+            "sql_license_mode": effective_license_mode,
+        },
+        "reasoning": {
+            "tier_selection": {
+                "tier": recommended_sku["tier"],
+                "family": recommended_sku["family"],
+                "justification": f"Selected Azure SQL Database {recommended_sku['tier']} ({recommended_sku['family']}). {lic_note}",
+            },
+            "compute_sizing": {
+                "source_vcpus": vcpus,
+                "target_vcpus": t["target_vcpus"],
+                "sku_vcpus": recommended_sku["vcpus"],
+                "source_ram_gb": ram_gb,
+                "target_ram_gib": t["target_ram_gib"],
+                "sku_ram_gib": recommended_sku["memory_gib"],
+                "headroom_label": t["headroom_label"],
+                "justification": (
+                    f"{recommended_sku['sku']} provides {recommended_sku['vcpus']} vCores and "
+                    f"{recommended_sku['memory_gib']:.1f} GiB RAM for {t['headroom_label']} sizing."
+                ),
+            },
+            "storage_sizing": {
+                "source_disk_gb": disk_gb,
+                "target_storage_gib": t["target_storage_gib"],
+                "overhead_factor": "30%",
+                "baseline_iops": effective_iops,
+                "free_iops": effective_iops,
+                "vm_iops_cap": effective_iops,
+                "effective_iops": effective_iops,
+                "iops_justification": f"Azure SQL Database {recommended_sku['tier']} automatically scales IOPS with vCores (up to {effective_iops:,} IOPS).",
+                "justification": f"Sized to {t['target_storage_gib']:,} GiB (+30% headroom for growth and log/temp overhead).",
+            },
+            "high_availability": {
+                "enabled": ha_enabled,
+                "mode": ha_mode,
+                "justification": f"{ha_mode} configured for {'production' if is_production else 'non-production'} workload.",
             },
         },
     }
@@ -689,6 +848,21 @@ def recommend_cpu_profile(
             rec_arch = next((s["cpu_arch"] for s in enriched if s["series_gen"] == rec_gen), rec_arch)
             rationale = f"Selected {rec_arch} {rec_gen} from the available regional PostgreSQL catalog."
 
+    elif target == TARGET_SQL_DB:
+        rec_arch = "Intel"
+        if t["target_storage_gib"] > 4096 and _has("Intel", "Premium-series"):
+            rec_gen = "Premium-series"
+            rationale = "Storage exceeds 4 TB (General Purpose cap): Hyperscale Premium-series (Intel Ice Lake) supports up to 100 TB."
+        elif _has("Intel", "Gen5"):
+            rec_gen = "Gen5"
+            rationale = (
+                f"Gen5 (Intel Broadwell, 5.1 GiB/vCore) covers {t['target_vcpus']} vCores and "
+                f"{t['target_ram_gib']:.0f} GiB RAM across General Purpose, Hyperscale, and Business Critical."
+            )
+        else:
+            rec_gen = gens[0] if gens else "Gen5"
+            rationale = f"Selected {rec_gen} from available regional Azure SQL Database hardware families."
+
     elif target == TARGET_SQL_MI:
         rec_arch = "Intel"
         tier_filter = (
@@ -860,6 +1034,8 @@ def recommend_target(
                     sto_why.get("iops_justification", "")
                     + " Premium SSD v2 includes 3,000 free IOPS and 125 MB/s free throughput."
                 )
+    elif target == TARGET_SQL_DB:
+        rec = _recommend_sql_db(catalog=filtered_catalog, **kwargs)
     elif target == TARGET_SQL_MI:
         rec = _recommend_sql_mi(catalog=filtered_catalog, **kwargs)
     elif target == TARGET_ORACLE_PAAS:
